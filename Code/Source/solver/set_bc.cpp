@@ -387,12 +387,6 @@ void genBC_Integ_X(ComMod& com_mod, const CmMod& cm_mod, const std::string& genF
   auto& cplBC = com_mod.cplBC;
   auto& cm = com_mod.cm;
 
-  int len = cplBC.binPath.size() + 1 + cplBC.commuName.size() + 1;
-  char command[len];
-  strcpy(command, cplBC.binPath.c_str());
-  strcat(command, " ");
-  strcat(command, cplBC.commuName.c_str());
-
   // If this process is the master process on the communicator
   if (cm.mas(cm_mod)) {
     for (int iFa = 0; iFa < cplBC.nFa; iFa++) {
@@ -458,7 +452,7 @@ void genBC_Integ_X(ComMod& com_mod, const CmMod& cm_mod, const std::string& genF
     genBC_writer.close();
     
     // Call genBC executable which reads the communication file GenBC.int
-    system(command);
+    utils::run_process(cplBC.binPath, cplBC.commuName);
 
     // Read outputs from genBC, which are in the same GenBC.int
     std::ifstream genBC_reader(cplBC.commuName, std::ios::out | std::ios::binary);
@@ -1178,7 +1172,7 @@ void set_bc_dir_l(ComMod& com_mod, const bcType& lBc, const faceType& lFa, Array
       throw std::runtime_error("[set_bc_dirl] Inconsistent DOF");
     }
 
-    all_fun::igbc(com_mod, lBc.gm, lY, lA);
+    all_fun::igbc(com_mod.time, lBc.gm, lY, lA);
     return;
   
   } else if (utils::btest(lBc.bType, enum_int(BoundaryConditionType::bType_ustd))) {
@@ -1387,16 +1381,10 @@ void set_bc_dir_wl(ComMod& com_mod, const bcType& lBc, const mshType& lM, const 
     Vector<double> Nw(fs[0].eNoN); 
     Array<double> Nwx(nsd,fs[0].eNoN), Nwxi(nsd,fs[0].eNoN);
 
-    Array<double> xql(nsd,fs[1].eNoN), Nqx(nsd,fs[1].eNoN);
+    Array<double> Nqx(nsd,fs[1].eNoN);
     Vector<double> Nq(fs[1].eNoN); 
 
     xwl = xl;
-
-    for (int i = 0; i < nsd; i++) {
-      for (int j = 0; j < fs[1].eNoN; j++) {
-        xql(i,j) = xl(i,j);
-      }
-    }
 
     // Create local copies of the wall/solid/interface quantites
     //
@@ -1450,11 +1438,10 @@ void set_bc_dir_wl(ComMod& com_mod, const bcType& lBc, const mshType& lM, const 
         nn::gnn(fs[0].eNoN, nsd, nsd, Nwxi, xwl, Nwx, Jac, Ks);
       }
 
-      // Compute Nq of the mesh at the face integration point using
-      // Newton method.
+      // Compute Nq at the same parametric coordinate, which also holds
+      // for curved elements.
       //
-      xi = xi0;
-      nn::get_nnx(nsd, fs[1].eType, fs[1].eNoN, xql, fs[1].xib, fs[1].Nb, xp, xi, Nq, Nqx);
+      nn::get_gnn(nsd, fs[1].eType, fs[1].eNoN, xi, Nq, Nqx);
 
       if (nsd == 3) {
         fluid::bw_fluid_3d(com_mod, fs[0].eNoN, fs[1].eNoN, w, Nw, Nq, Nwx, yl, ub, nV, tauB, lR, lK);
@@ -1541,6 +1528,8 @@ void set_bc_neu_l(ComMod& com_mod, const CmMod& cm_mod, const bcType& lBc, const
   int nNo = lFa.nNo;
   Vector<double> h(1);
   Vector<double> tmpA(nNo); 
+  const double alpha_time =
+      utils::generalized_alpha_time(com_mod.time, com_mod.dt, eq.af);
 
   // Geting the contribution of Neu BC
   //
@@ -1561,7 +1550,7 @@ void set_bc_neu_l(ComMod& com_mod, const CmMod& cm_mod, const bcType& lBc, const
        Array<double> hg(nrows,ncols);
        Array<double> tmpA_a(nrows,ncols);
 
-       all_fun::igbc(com_mod, lBc.gm, tmpA_a, hg);
+       all_fun::igbc(alpha_time, lBc.gm, tmpA_a, hg);
 
        int n = 0;
        for (int j = 0; j < ncols; j++) {
@@ -1610,7 +1599,7 @@ void set_bc_neu_l(ComMod& com_mod, const CmMod& cm_mod, const bcType& lBc, const
        h(0) = lBc.g;
 
      } else if (utils::btest(lBc.bType, iBC_ustd)) {
-       h = lBc.gt.value(com_mod.time);
+       h = lBc.gt.value(alpha_time);
 
      } else {
        throw std::runtime_error("[set_bc_neu_l] Correction in SETBCNEU is needed");
@@ -1942,6 +1931,8 @@ void set_bc_trac_l(ComMod& com_mod, const CmMod& cm_mod, const bcType& lBc, cons
   const int cEq = com_mod.cEq;
   const auto& eq = com_mod.eq[cEq];
   auto& cDmn = com_mod.cDmn;
+  const double alpha_time =
+      utils::generalized_alpha_time(com_mod.time, com_mod.dt, eq.af);
 
   int iM = lFa.iM;
   int nNo = lFa.nNo;
@@ -1957,7 +1948,7 @@ void set_bc_trac_l(ComMod& com_mod, const CmMod& cm_mod, const bcType& lBc, cons
 
   if (utils::btest(lBc.bType,iBC_gen)) {
     Array<double> tmpA(nsd,nNo), hl(nsd,nNo);
-    all_fun::igbc(com_mod, lBc.gm, tmpA, hl);
+    all_fun::igbc(alpha_time, lBc.gm, tmpA, hl);
     for (int a = 0; a < nNo; a++) {
       int Ac = lFa.gN(a);
       hg.set_col(Ac, tmpA.col(a));
@@ -1974,7 +1965,7 @@ void set_bc_trac_l(ComMod& com_mod, const CmMod& cm_mod, const bcType& lBc, cons
       throw std::runtime_error(
           "[set_bc_trac_l]  Traction dof not initialized properly");
     }
-     const Vector<double> h = lBc.gt.value(com_mod.time);
+     const Vector<double> h = lBc.gt.value(alpha_time);
      for (int a = 0; a < nNo; a++) {
        int Ac = lFa.gN(a);
        hg.set_col(Ac, h);

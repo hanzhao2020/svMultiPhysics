@@ -8,6 +8,7 @@
 #include "fs.h"
 #include "ib.h"
 #include "lhsa.h"
+#include "mat_fun.h"
 #include "nn.h"
 #include "utils.h"
 #include "ris.h"
@@ -625,7 +626,6 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
     Array<double> Nwx(nsd,fs[0].eNoN); 
     Array<double> Nwxx(l,fs[0].eNoN);
 
-    Array<double> xql(nsd,fs[1].eNoN); 
     Array<double> Nqx(nsd,fs[1].eNoN);
 
     #ifdef debug_construct_fluid
@@ -636,12 +636,6 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
     #endif
 
     xwl = xl;
-
-    for (int i = 0; i < xql.nrows(); i++) { 
-      for (int j = 0; j < fs[1].eNoN; j++) { 
-        xql(i,j) = xl(i,j);
-      }
-    }
 
     // Gauss integration 1
     //
@@ -668,14 +662,6 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
       #ifdef debug_construct_fluid
       dmsg << "===== g: " << g+1;
       #endif
-      if (g == 0 || !fs[1].lShpF) {
-        auto Nx = fs[1].Nx.rslice(g);
-        nn::gnn(fs[1].eNoN, nsd, nsd, Nx, xql, Nqx, Jac, ksix);
-        if (utils::is_zero(Jac)) {
-           throw std::runtime_error("[construct_fluid] Jacobian for element " + std::to_string(e) + " is < 0.");
-        }
-      }
-
       if (g == 0 || !fs[0].lShpF) {
         auto Nx = fs[0].Nx.rslice(g);
         nn::gnn(fs[0].eNoN, nsd, nsd, Nx, xwl, Nwx, Jac, ksix);
@@ -685,6 +671,13 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
 
         auto Nxx = fs[0].Nxx.rslice(g);
         nn::gn_nxx(l, fs[0].eNoN, nsd, nsd, Nx, Nxx, xwl, Nwx, Nwxx); 
+      }
+
+      if (vmsStab) {
+        Nqx = Nwx;
+      } else {
+        mat_fun::eigen_view_mutable(Nqx).noalias() =
+            mat_fun::eigen_view(Nwx) * mat_fun::eigen_view(lM.pressure_node_weights).transpose();
       }
 
       double w = fs[0].w(g) * Jac;
@@ -755,13 +748,11 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
         }
       }
 
-      if (g == 0 || !fs[1].lShpF) {
-        auto Nx = fs[1].Nx.rslice(g);
-        nn::gnn(fs[1].eNoN, nsd, nsd, Nx, xql, Nqx, Jac, ksix);
-
-        if (utils::is_zero(Jac)) {
-           throw std::runtime_error("[construct_fluid] Jacobian for element " + std::to_string(e) + " is < 0.");
-        }
+      if (vmsStab) {
+        Nqx = Nwx;
+      } else {
+        mat_fun::eigen_view_mutable(Nqx).noalias() =
+            mat_fun::eigen_view(Nwx) * mat_fun::eigen_view(lM.pressure_node_weights).transpose();
       }
       double w = fs[1].w(g) * Jac;
 
@@ -777,7 +768,7 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
           urisValveVelTermTotal = urisValveVelTermTotalEl.rcol(g);
         }
         const double h = element_length_from_metric(ksix, nsd);
-        const auto xq = quadrature_point(nsd, N1, xql);
+        const auto xq = quadrature_point(nsd, N0, xwl);
         const double ib_vms_s = ib::ib_vms_stabilization_s(com_mod, xq, h);
         fluid_3d_c(com_mod, vmsStab, fs[0].eNoN, fs[1].eNoN, w, ksix, N0, N1, 
               Nwx, Nqx, Nwxx, al, yl, bfl, lR, lK, brinkman_inverse_permeability,
@@ -787,7 +778,7 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
         auto N0 = fs[0].N.rcol(g); 
         auto N1 = fs[1].N.rcol(g); 
         const double h = element_length_from_metric(ksix, nsd);
-        const auto xq = quadrature_point(nsd, N1, xql);
+        const auto xq = quadrature_point(nsd, N0, xwl);
         const double ib_vms_s = ib::ib_vms_stabilization_s(com_mod, xq, h);
         fluid_2d_c(com_mod, vmsStab, fs[0].eNoN, fs[1].eNoN, w, ksix, N0, N1, 
               Nwx, Nqx, Nwxx, al, yl, bfl, lR, lK, brinkman_inverse_permeability, ib_vms_s);
@@ -1340,8 +1331,8 @@ void fluid_2d_m(ComMod& com_mod, const int vmsFlag, const int eNoNw, const int e
   
   kS = ctC * kS * pow(mu/rho,2.0);
   
-  // tauM = tau_M / rho = tau_SUPS / rho
-  double tauM = 1.0 / (rho * sqrt(ib_vms_s * (kT + kU + kS)));
+  // tauM = tau_M / rho = tau_SUPS / rho; 0 for Taylor-Hood (no VMS stabilization)
+  double tauM = vmsFlag ? 1.0 / (rho * sqrt(ib_vms_s * (kT + kU + kS))) : 0.0;
 
   // rV[i] = ith component of (acceleration + convective term - body force)
   Vector<double> rV(2);
@@ -2063,7 +2054,8 @@ void fluid_3d_m(ComMod& com_mod, const int vmsFlag, const int eNoNw, const int e
             + Kxi(0,1)*Kxi(0,1) + Kxi(1,1)*Kxi(1,1) + Kxi(2,1)*Kxi(2,1)
             + Kxi(0,2)*Kxi(0,2) + Kxi(1,2)*Kxi(1,2) + Kxi(2,2)*Kxi(2,2);
   kS = ctC * kS * pow(mu/rho,2.0);
-  double tauM = 1.0 / (rho * sqrt(ib_vms_s * (kT + kU + kS)));
+  // 0 for Taylor-Hood (no VMS stabilization)
+  double tauM = vmsFlag ? 1.0 / (rho * sqrt(ib_vms_s * (kT + kU + kS))) : 0.0;
 
   #ifdef debug_fluid_3d_m
   dmsg << "kT: " << kT;

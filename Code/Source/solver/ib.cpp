@@ -5,10 +5,12 @@
 
 #include "all_fun.h"
 #include "lhsa.h"
+#include "mat_fun.h"
 #include "nn.h"
 #include "utils.h"
 
 #include "fluid/fluid.h"
+#include "solid/mat_models.h"
 #include "solid/sv_struct.h"
 
 #include <algorithm>
@@ -1688,7 +1690,7 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
   auto& pS0 = com_mod.pS0;
   auto& pSn = com_mod.pSn;
   auto& pSa = com_mod.pSa;
-  bool pstEq = com_mod.pstEq;
+  const bool compute_prestress = com_mod.compute_prestress;
   auto& ib_data = com_mod.ib;
 
   for (int a = 0; a < ib_data.tnNo; a++) {
@@ -1749,16 +1751,14 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
     }
 
     const int eNoN = ib_mesh.eNoN;
-    int nFn = ib_mesh.nFn;
-    if (nFn == 0) {
-      nFn = 1;
-    }
+    const bool mesh_has_fibers = ib_mesh.fibers.has_fibers();
+    const bool prestrained = ib_mesh.prestrain.has_prestrain();
 
     Vector<int> ptr(eNoN), solid_nodes(eNoN);
     Vector<double> pSl(nsymd), N(eNoN);
     ActiveStress::Evaluator active_stress_evaluator;
     Array<double> xl(nsd,eNoN), al(tDof,eNoN), yl(tDof,eNoN), dl(tDof,eNoN),
-        bfl(nsd,eNoN), fN(nsd,nFn), pS0l(nsymd,eNoN), Nx(nsd,eNoN), lR(dof,eNoN);
+        bfl(nsd,eNoN), pS0l(nsymd,eNoN), Nx(nsd,eNoN), lR(dof,eNoN);
     Array3<double> lK(dof*dof,eNoN,eNoN);
 
     for (int e = 0; e < ib_mesh.nEl; e++) {
@@ -1768,7 +1768,8 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
         continue;
       }
 
-      fN = 0.0;
+      const bool orthonormalize_fibers =
+          mat_models::requires_orthonormal_fiber_basis(eq.dmn[cDmn].stM.isoType);
       pS0l = 0.0;
 
       for (int a = 0; a < eNoN; a++) {
@@ -1793,14 +1794,6 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
           dl(i,a) = ib_data.Ubk(i,ib_Ac);
         }
 
-        if (ib_mesh.fN.size() != 0) {
-          for (int iFn = 0; iFn < nFn; iFn++) {
-            for (int i = 0; i < nsd; i++) {
-              fN(i,iFn) = ib_mesh.fN(i+nsd*iFn,e);
-            }
-          }
-        }
-
         if (pS0.size() != 0) {
           pS0l.set_col(a, pS0.col(global_Ac));
         }
@@ -1818,9 +1811,16 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
 
       double Jac{0.0};
       Array<double> ksix(nsd,nsd);
+      Array<double> fiber_values = Fibers::zero_fibers(nsd);
+      Eigen::MatrixXd F0 = Eigen::MatrixXd::Identity(nsd, nsd);
 
       for (int g = 0; g < ib_mesh.nG; g++) {
-        const bool recompute_visc = (g == 0 || !ib_mesh.lShpF);
+        if (mesh_has_fibers) {
+          fiber_values = ib_mesh.fibers.get_quadrature_fibers(nsd, g, e, orthonormalize_fibers);
+        }
+        auto fibers = mat_fun::eigen_view_mutable(fiber_values);
+
+        bool recompute_visc = (g == 0 || !ib_mesh.lShpF);
         if (recompute_visc) {
           auto Nx_g = ib_mesh.Nx.slice(g);
           nn::gnn(eNoN, nsd, nsd, Nx_g, xl, Nx, Jac, ksix);
@@ -1830,19 +1830,28 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
           }
         }
 
+        if (prestrained) {
+          const Eigen::MatrixXd F0_g = ib_mesh.prestrain.get(g, e);
+          // A nonuniform F0 makes the pulled-back Nx nonuniform as well.
+          recompute_visc = recompute_visc || F0_g != F0;
+          F0 = F0_g;
+        }
+
         const double w = ib_mesh.w(g) * Jac;
         N = ib_mesh.N.col(g);
         pSl = 0.0;
 
         if (nsd == 3) {
-          struct_ns::struct_3d(com_mod, cep_mod, eNoN, nFn, w, N, Nx, al, yl, dl, bfl, fN, pS0l, pSl,
+          struct_ns::struct_3d(com_mod, cep_mod, eNoN, w, N, Nx, al, yl, dl, bfl,
+                               mat_fun::Matrix<3>(F0), fibers, pS0l, pSl,
                                active_stress_evaluator, lR, lK, recompute_visc);
         } else if (nsd == 2) {
-          struct_ns::struct_2d(com_mod, cep_mod, eNoN, nFn, w, N, Nx, al, yl, dl, bfl, fN, pS0l, pSl,
+          struct_ns::struct_2d(com_mod, cep_mod, eNoN, w, N, Nx, al, yl, dl, bfl,
+                               mat_fun::Matrix<2>(F0), fibers, pS0l, pSl,
                                active_stress_evaluator, lR, lK, recompute_visc);
         }
 
-        if (pstEq) {
+        if (compute_prestress) {
           for (int a = 0; a < eNoN; a++) {
             const int global_Ac = ib_data.gN(ptr(a));
             pSa(global_Ac) = pSa(global_Ac) + w*N(a);

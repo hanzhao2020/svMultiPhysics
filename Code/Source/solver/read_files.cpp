@@ -8,12 +8,15 @@
 #include "Core/Exception.h"
 #include "FE/Common/FEException.h"
 #include "ActiveStress.h"
+#include "Fibers.h"
 #include "all_fun.h"
 #include "consts.h"
 #include "porous/darcy.h"
 #include "electrophysiology/IonicModel.h"
 #include "read_msh.h"
+#include "solid/mat_models.h"
 #include "vtk_xml.h"
+#include "utils.h"
 
 #include "Array.h"
 #include "CepMod.h"
@@ -22,6 +25,7 @@
 #include "fsils_api.hpp"
 #include "fils_struct.hpp"
 
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <math.h>
@@ -1269,20 +1273,78 @@ void read_cep_domain(Simulation* simulation, EquationParameters* eq_params, Doma
     cep_mod.nXion = lDmn.cep.nX + lDmn.cep.nG;
   } 
 
-  // Set conductivity.
+  // Isotropic and directional conductivity contributions
+  const bool isotropic_defined =
+      domain_params->isotropic_conductivity.defined();
+  const bool fiber_defined = domain_params->fiber_conductivity.defined();
+  const bool sheet_defined = domain_params->sheet_conductivity.defined();
+  const bool sheet_normal_defined =
+      domain_params->sheet_normal_conductivity.defined();
+
+  svmp::throw_if<svmp::ParseException>(
+      !isotropic_defined && !fiber_defined,
+      "[read_cep_domain] CEP domains require Isotropic_conductivity, "
+      "Fiber_conductivity, or both.");
+  svmp::throw_if<svmp::ParseException>(
+      sheet_defined && !fiber_defined,
+      "[read_cep_domain] Sheet_conductivity cannot be specified without "
+      "Fiber_conductivity.");
+  svmp::throw_if<svmp::ParseException>(
+      sheet_normal_defined && !sheet_defined,
+      "[read_cep_domain] Sheet_normal_conductivity cannot be specified "
+      "without Sheet_conductivity.");
+
   lDmn.cep.Diso = domain_params->isotropic_conductivity();
 
-  // Set the number of fiber directions (nFn) determined by the
-  // given number of anisotropic conductivity values.
-  lDmn.cep.nFn = domain_params->anisotropic_conductivity.size(); 
-  if (lDmn.cep.nFn == 0) { 
-    lDmn.cep.nFn = 1;
+  const int num_conductivities = static_cast<int>(fiber_defined) +
+      static_cast<int>(sheet_defined) +
+      static_cast<int>(sheet_normal_defined);
+  lDmn.cep.D.resize(num_conductivities);
+  if (fiber_defined) {
+    lDmn.cep.D[0] = domain_params->fiber_conductivity();
+  }
+  if (sheet_defined) {
+    lDmn.cep.D[1] = domain_params->sheet_conductivity();
+  }
+  if (sheet_normal_defined) {
+    lDmn.cep.D[2] = domain_params->sheet_normal_conductivity();
   }
 
-  // Set the anisotropic conductivity values. 
-  lDmn.cep.Dani.resize(lDmn.cep.nFn);
-  for (int i = 0; i < domain_params->anisotropic_conductivity.size(); i++) {
-    lDmn.cep.Dani[i] = domain_params->anisotropic_conductivity[i];
+  // Directional conductivity must fit each mesh this domain can apply to,
+  // and non-fiber meshes need fiber directions when any D[i] term is present.
+  if (lDmn.cep.D.size() != 0) {
+    auto& com_mod = simulation->get_com_mod();
+    for (int iM = 0; iM < com_mod.nMsh; iM++) {
+      auto& msh = com_mod.msh[iM];
+
+      bool domain_applies = false;
+      if (lDmn.Id == -1) {
+        domain_applies = true;
+      } else if (msh.eId.size() != 0) {
+        for (int e = 0; e < msh.gnEl; e++) {
+          if (utils::btest(msh.eId[e], lDmn.Id)) {
+            domain_applies = true;
+            break;
+          }
+        }
+      }
+      if (!domain_applies) {
+        continue;
+      }
+
+      const int insd = msh.lFib ? 1 : com_mod.nsd;
+      svmp::throw_if<svmp::ParseException>(
+          lDmn.cep.D.size() > insd,
+          "[read_cep_domain] CEP domain " + std::to_string(lDmn.Id) +
+              " defines " + std::to_string(lDmn.cep.D.size()) +
+              " directional conductivity value(s), but mesh '" + msh.name +
+              "' supports at most " + std::to_string(insd) + ".");
+      svmp::throw_if<svmp::ParseException>(
+          !msh.lFib && !msh.fibers.has_fibers(),
+          "[read_cep_domain] Directional conductivity requires fiber "
+          "directions on mesh '" +
+              msh.name + "'.");
+    }
   }
 
   // Set myocardium zone id.
@@ -1669,6 +1731,21 @@ void read_eq(Simulation* simulation, EquationParameters* eq_params, eqType& lEq)
     com_mod.ibFlag = true;
   }
 
+  auto &line_search_params = eq_params->line_search;
+
+  // If the line search element is present, enable line search for this equation
+  // and set its parameters. Line search is disabled by default.
+  if (line_search_params.defined()) {
+    lEq.line_search_enabled = true;
+    lEq.line_search_minimum_decrease =
+        line_search_params.minimum_decrease.value();
+    lEq.line_search_step_reduction_factor =
+        line_search_params.step_reduction_factor.value();
+    lEq.line_search_minimum_step_length =
+        line_search_params.minimum_step_length.value();
+    lEq.line_search_verbose = line_search_params.verbose.value();
+  }
+
   // Initialize coupled BC.
   //
   auto& chnl_mod = simulation->chnl_mod;
@@ -1744,7 +1821,11 @@ void read_eq(Simulation* simulation, EquationParameters* eq_params, eqType& lEq)
   // Set equation properties.
   //
   if (eq_params->prestress.defined() && eq_params->prestress.value()) {
-    simulation->com_mod.pstEq = true;
+    simulation->com_mod.compute_prestress = true;
+  }
+
+  if (eq_params->prestrain.defined() && eq_params->prestrain.value()) {
+    simulation->com_mod.compute_prestrain = true;
   }
 
   bool THflag = false; 
@@ -1936,8 +2017,7 @@ void read_files(Simulation* simulation, const std::string& file_name)
     std::string hist_file_name;
 
     if (chnl_mod.appPath != "") { 
-      auto mkdir_arg = std::string("mkdir -p ") + chnl_mod.appPath;
-      std::system(mkdir_arg.c_str());
+      std::filesystem::create_directories(chnl_mod.appPath);
       hist_file_name = chnl_mod.appPath + "/" + simulation->history_file_name;
     } else {
       hist_file_name = simulation->history_file_name;
@@ -2027,7 +2107,18 @@ void read_files(Simulation* simulation, const std::string& file_name)
 
     if (com_mod.rmsh.isReqd && com_mod.eq[0].phys != EquationType::phys_FSI) {   
       throw std::runtime_error("Remeshing is applicable only for FSI equation");
-    }     
+    }
+
+    if (com_mod.rmsh.isReqd) {
+      for (int iM = 0; iM < com_mod.nMsh; ++iM) {
+        const auto location = com_mod.msh[iM].fibers.get_data_location();
+        svmp::throw_if<svmp::ParseException>(
+          location == Fibers::DataCollocation::point ||
+          location == Fibers::DataCollocation::cell,
+          "Remeshing is not supported with point- or cell-associated fiber "
+          "directions.");
+      }
+    }
 
     if (com_mod.iCntct) {   
       if (eq.phys != EquationType::phys_shell) {
@@ -2057,6 +2148,96 @@ void read_files(Simulation* simulation, const std::string& file_name)
   #ifdef debug_read_files
   dmsg << "Done Read equations " << " ";
   #endif
+
+  if (com_mod.compute_prestrain) {
+    svmp::throw_if<svmp::FE::InvalidArgumentException>(com_mod.compute_prestress,
+        "Prestress and Prestrain can not both be set.");
+    svmp::throw_if<svmp::NotImplementedException>(com_mod.stFileFlag,
+        "A Prestrain run can not be restarted from a .bin file. "
+        "Point Prestrain_file_path at its last VTU file instead.");
+
+    // Every prestrain iteration restarts the solution from rest, and its time is
+    // fictitious, so any other physics would be erased or advanced meaninglessly.
+    const auto& eq = com_mod.eq[0];
+    svmp::throw_if<svmp::FE::InvalidArgumentException>(com_mod.nEq != 1,
+        "A Prestrain run solves a single struct equation, but this input has " +
+        std::to_string(com_mod.nEq) + " equations. Every prestrain iteration starts the solution again "
+        "from rest in fictitious time, which other physics cannot follow.");
+
+    svmp::throw_if<svmp::FE::InvalidArgumentException>(eq.phys != EquationType::phys_struct,
+        "Prestrain solves are currently only supported for struct equations.");
+
+    svmp::throw_if<svmp::NotImplementedException>(com_mod.nMsh != 1,
+        "A Prestrain solves only supports a single mesh, but this input has "
+        + std::to_string(com_mod.nMsh) + " meshes.");
+
+    // A prestrain iteration composes its update into F0; a line search would
+    // have to compose every trial step to judge it by the composed residual.
+    svmp::throw_if<svmp::FE::InvalidArgumentException>(eq.line_search_enabled,
+        "Line_search_experimental is not supported in a Prestrain run. It remains available "
+        "in forward runs that read a prestrain through Prestrain_file_path.");
+
+    for (const auto& bc : eq.bc) {
+      svmp::throw_if<svmp::FE::InvalidArgumentException>(bc.flwP,
+          "A Prestrain run applies its pressure on the imaged surface, which does not move, so "
+          "Follower_pressure_load must be false. Follower loads remain available in forward runs "
+          "that read a prestrain through Prestrain_file_path.");
+
+      const bool dirichlet = utils::btest(bc.bType, enum_int(BoundaryConditionType::bType_Dir));
+      const bool steady_zero = utils::btest(bc.bType, enum_int(BoundaryConditionType::bType_std)) && bc.g == 0.0;
+      svmp::throw_if<svmp::FE::InvalidArgumentException>(dirichlet && !steady_zero,
+          "The Dirichlet condition on the face named '" + com_mod.msh[bc.iM].fa[bc.iFa].name +
+          "' must be steady with a value of 0 in a Prestrain solve.");
+    }
+
+    svmp::throw_if<svmp::FE::InvalidArgumentException>(
+        !com_mod.iniFilePath.empty() || com_mod.Dinit.size() != 0 || com_mod.Vinit.size() != 0,
+        "A Prestrain run starts every iteration from rest, so it does not support "
+        "Simulation_initialization_file_path, Initial_displacements_file_path or "
+        "Initial_velocities_file_path.");
+  }
+
+  for (const auto& msh : com_mod.msh) {
+    // If this mesh carries a prestrain either through a prestrain solve or input file.
+    if (com_mod.compute_prestrain || msh.prestrain.has_prestrain()) {
+      // The prestrain is held at the mesh's Gauss points, which the momentum and
+      // continuity integrations of a Taylor-Hood element do not use.
+      svmp::throw_if<svmp::NotImplementedException>(msh.nFs != 1,
+          "A prestrain requires the same quadrature for the momentum and continuity "
+          "equations (P1P1) on the mesh named '" + msh.name + "'; Taylor-Hood is not supported.");
+
+      bool linear_or_shell = msh.lShl;
+      for (const auto& lEq : com_mod.eq) {
+        for (const auto& lDmn : lEq.dmn) {
+          if (lDmn.phys != EquationType::phys_lElas) {
+            continue;
+          }
+          if (lDmn.Id == -1) {
+            linear_or_shell = true;
+          } else if (msh.eId.size() != 0) {
+            for (int e = 0; e < msh.gnEl && !linear_or_shell; e++) {
+              linear_or_shell = utils::btest(msh.eId[e], lDmn.Id);
+            }
+          }
+        }
+      }
+      svmp::throw_if<svmp::NotImplementedException>(linear_or_shell,
+          "The mesh named '" + msh.name + "' has a prestrain, but it is solved as linear elasticity "
+          "or as a shell, which do not apply it. Only struct solids support a prestrain.");
+
+      // A ustruct solid's hydrostatic prestress would have to come from its pressure
+      // field, which starts from zero.
+      svmp::throw_if<svmp::NotImplementedException>(com_mod.sstEq,
+          "A prestrain can not be applied to a ustruct (velocity-pressure) solid: its hydrostatic "
+          "part would have to be carried by the pressure field, which starts from zero. Use a struct "
+          "equation for the prestrained solid.");
+
+      // F0 is held per element of the mesh as read. Remeshing would leave it behind.
+      svmp::throw_if<svmp::NotImplementedException>(com_mod.rmsh.isReqd,
+          "A prestrain is not supported with remeshing: the prestrain is stored per element of the "
+          "original mesh and is not carried to a new one.");
+    }
+  }
 
   auto& cep_mod = simulation->get_cep_mod();
 
@@ -2289,6 +2470,59 @@ void read_mat_model(Simulation* simulation, EquationParameters* eq_params, Domai
     set_material_props[cmodel_type](domain_params, mu, kap, lam, lDmn);
    } catch (const std::bad_function_call& exception) {
     throw std::runtime_error("[read_mat_model] Constitutive model type '" + cmodel_str + "' is not implemented.");
+  }
+
+  // Anisotropic models need enough fiber directions on every mesh this
+  // domain can apply to. 
+  auto& com_mod = simulation->get_com_mod();
+  const int nsd = com_mod.nsd;
+  const auto iso_type = lDmn.stM.isoType;
+  const int min_fiber_dirs =
+      mat_models::minimum_fiber_directions_required(iso_type, nsd);
+
+  if (min_fiber_dirs > 0) {
+    svmp::throw_if<svmp::ParseException>(
+        iso_type == ConstitutiveModelType::stIso_Gucci && nsd != 3,
+        "[read_mat_model] Guccione requires a 3D mesh.");
+
+    const bool needs_orthonormal_basis =
+        mat_models::requires_orthonormal_fiber_basis(iso_type);
+
+    for (int iM = 0; iM < com_mod.nMsh; iM++) {
+      auto& msh = com_mod.msh[iM];
+
+      bool domain_applies = false;
+      if (lDmn.Id == -1) {
+        domain_applies = true;
+      } else if (msh.eId.size() != 0) {
+        for (int e = 0; e < msh.gnEl; e++) {
+          if (utils::btest(msh.eId[e], lDmn.Id)) {
+            domain_applies = true;
+            break;
+          }
+        }
+      }
+      if (!domain_applies) {
+        continue;
+      }
+
+      const int num_dirs = msh.fibers.get_num_directions();
+      svmp::throw_if<svmp::ParseException>(
+          num_dirs < min_fiber_dirs,
+          "[read_mat_model] Constitutive model '" + cmodel_str +
+              "' requires at least " + std::to_string(min_fiber_dirs) +
+              " fiber direction(s), but mesh '" + msh.name + "' provides " +
+              std::to_string(num_dirs) + ".");
+      // Orthonormal models complete a partial basis, but cannot accept more
+      // directions than the spatial dimension.
+      svmp::throw_if<svmp::ParseException>(
+          needs_orthonormal_basis && num_dirs > nsd,
+          "[read_mat_model] Constitutive model '" + cmodel_str +
+              "' requires " + std::to_string(min_fiber_dirs) + " or " +
+              std::to_string(nsd) +
+              " fiber direction(s) to form an orthonormal basis, but mesh '" +
+              msh.name + "' provides " + std::to_string(num_dirs) + ".");
+    }
   }
 
   // Check for shell model

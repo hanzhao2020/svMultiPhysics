@@ -4,11 +4,14 @@
 #include "fsi.h"
 
 #include "all_fun.h"
+#include "prestrain.h"
 #include "consts.h"
 #include "fluid/fluid.h"
 #include "fs.h"
 #include "lhsa.h"
+#include "mat_fun.h"
 #include "nn.h"
+#include "solid/mat_models.h"
 #include "solid/sv_struct.h"
 #include "solid/ustruct.h"
 #include "utils.h"
@@ -18,6 +21,7 @@
 #include <array>
 #include <iomanip>
 #include <math.h>
+#include <optional>
 
 namespace fsi {
 
@@ -38,8 +42,7 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
   using namespace consts;
 
   int eNoN = lM.eNoN;
-  int nFn  = lM.nFn;
-  if (nFn == 0) nFn = 1;
+  const bool mesh_has_fibers = lM.fibers.has_fibers();
 
   bool  vmsStab = false;
   if (lM.nFs == 1) {
@@ -66,8 +69,8 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
 
   Vector<int> ptr(eNoN); 
   Array3<double> lK(dof*dof,eNoN,eNoN), lKd(dof*nsd,eNoN,eNoN);
-  Array<double> xl(nsd,eNoN), al(tDof,eNoN), yl(tDof,eNoN), dl(tDof,eNoN), bfl(nsd,eNoN), 
-      fN(nsd,nFn), pS0l(nsymd,eNoN), lR(dof,eNoN);
+  Array<double> xl(nsd,eNoN), al(tDof,eNoN), yl(tDof,eNoN), dl(tDof,eNoN), bfl(nsd,eNoN),
+      pS0l(nsymd,eNoN), lR(dof,eNoN);
   Vector<double> pSl(nsymd);
   ActiveStress::Evaluator active_stress_evaluator;
 
@@ -91,21 +94,17 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
         (cPhys != Equation_struct) && (cPhys != Equation_ustruct)) {
       continue;
     }
+    const bool orthonormalize_fibers =
+      cPhys == Equation_struct || cPhys == Equation_ustruct
+      ? mat_models::requires_orthonormal_fiber_basis(
+          eq.dmn[cDmn].stM.isoType)
+      : false;
 
     // Update shape functions for NURBS
     //if (lM.eType == eType_NRB) CALL NRBNNX(lM, e)
 
     // Create local copies
-    fN  = 0.0;
     pS0l = 0.0;
-
-    if (lM.fN.size() != 0) {
-      for (int iFn = 0; iFn < nFn; iFn++) {
-        for (int i = 0; i < nsd; i++) {
-          fN(i,iFn) = lM.fN(i+nsd*iFn,e);
-        }
-      }
-    }
 
     for (int a = 0; a < eNoN; a++) {
       int Ac = lM.IEN(a,e);
@@ -152,16 +151,11 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
     Array<double> xwl(nsd,fs_1[0].eNoN);
     Array<double> Nwx(nsd,fs_1[0].eNoN);
     Array<double> Nwxx(l,fs_1[0].eNoN);
-    Array<double> xql(nsd,fs_1[1].eNoN);
     Array<double> Nqx(nsd,fs_1[1].eNoN);
 
-    xwl = xl;
+    const bool prestrained = lM.prestrain.has_prestrain() && cPhys == Equation_struct;
 
-    for (int i = 0; i < xql.nrows(); i++) {
-      for (int j = 0; j < fs_1[1].eNoN; j++) {
-        xql(i,j) = xl(i,j);
-      }
-    }
+    xwl = xl;
 
     // Gauss integration 1
     //
@@ -175,18 +169,19 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
       uris::eval_uris_ris_factors_quadrature(com_mod, lM, fs_1[0], e, urisFactorTotalEl, urisValveVelTermTotalEl);
     }
 
+    Array<double> fiber_values = Fibers::zero_fibers(nsd);
+    Eigen::MatrixXd F0 = Eigen::MatrixXd::Identity(nsd, nsd);
+
     for (int g = 0; g < fs_1[0].nG; g++) {
-      if (g == 0 || !fs_1[1].lShpF) {
-        auto Nx = fs_1[1].Nx.rslice(g);
-        nn::gnn(fs_1[1].eNoN, nsd, nsd, Nx, xql, Nqx, Jac, ksix);
-        if (utils::is_zero(Jac)) {
-           throw std::runtime_error("[construct_fsi] Jacobian for element " + std::to_string(e) + " is < 0.");
-        }
+      if (mesh_has_fibers) {
+        fiber_values = lM.fibers.get_quadrature_fibers(
+            nsd, g, e, orthonormalize_fibers);
       }
+      auto fibers = mat_fun::eigen_view_mutable(fiber_values);
 
       // Shape function gradients and the viscous response are constant
       // within linear triangles and tetrahedra.
-      const bool recompute_visc = (g == 0 || !fs_1[0].lShpF);
+      bool recompute_visc = (g == 0 || !fs_1[0].lShpF);
 
       if (recompute_visc) {
         auto Nx = fs_1[0].Nx.rslice(g);
@@ -197,6 +192,19 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
 
         auto Nxx = fs_1[0].Nxx.rslice(g);
         nn::gn_nxx(l, fs_1[0].eNoN, nsd, nsd, Nx, Nxx, xwl, Nwx, Nwxx);
+      }
+
+      if (vmsStab) {
+        Nqx = Nwx;
+      } else {
+        mat_fun::eigen_view_mutable(Nqx).noalias() =
+            mat_fun::eigen_view(Nwx) * mat_fun::eigen_view(lM.pressure_node_weights).transpose();
+      }
+
+      if (prestrained) {
+        const Eigen::MatrixXd F0_g = lM.prestrain.get(g, e);
+        recompute_visc = recompute_visc || F0_g != F0;
+        F0 = F0_g;
       }
 
       double w = fs_1[0].w(g) * Jac;
@@ -220,8 +228,8 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
 
           case Equation_struct: {
             auto N0 = fs_1[0].N.col(g);
-            struct_ns::struct_3d(com_mod, cep_mod, fs_1[0].eNoN, nFn, w, N0,
-                                 Nwx, al, yl, dl, bfl, fN, pS0l, pSl,
+            struct_ns::struct_3d(com_mod, cep_mod, fs_1[0].eNoN, w, N0,
+                                 Nwx, al, yl, dl, bfl, mat_fun::Matrix<3>(F0), fibers, pS0l, pSl,
                                  active_stress_evaluator, lR, lK, recompute_visc);
           } break;
           case Equation_lElas:
@@ -229,14 +237,14 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
             //CALL LELAS3D(fs(1).eNoN, w, fs(1).N(:,g), Nwx, al, dl, bfl, pS0l, pSl, lR, lK)
           break;
 
-          case Equation_ustruct:
+          case Equation_ustruct: {
             auto N0 = fs_1[0].N.col(g);
             auto N1 = fs_1[1].N.col(g);
             ustruct::ustruct_3d_m(com_mod, cep_mod, vmsStab, fs_1[0].eNoN,
-                                  fs_1[1].eNoN, nFn, w, Jac, N0, N1, Nwx, al,
-                                  yl, dl, bfl, fN, active_stress_evaluator, lR,
+                                  fs_1[1].eNoN, w, Jac, N0, N1, Nwx, al,
+                                  yl, dl, bfl, fibers, active_stress_evaluator, lR,
                                   lK, lKd, recompute_visc);
-            break;
+          } break;
           }
 
       } else if (nsd == 2) {
@@ -256,14 +264,14 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
 
           case Equation_struct: {
             auto N0 = fs_1[0].N.col(g);
-            struct_ns::struct_2d(com_mod, cep_mod, fs_1[0].eNoN, nFn, w, N0,
-                                 Nwx, al, yl, dl, bfl, fN, pS0l, pSl,
+            struct_ns::struct_2d(com_mod, cep_mod, fs_1[0].eNoN, w, N0,
+                                 Nwx, al, yl, dl, bfl, mat_fun::Matrix<2>(F0), fibers, pS0l, pSl,
                                  active_stress_evaluator, lR, lK, recompute_visc);
           } break;
 
           case Equation_ustruct:
             throw std::runtime_error("[construct_fsi] USTRUCT2D_M not implemented");
-            //CALL USTRUCT2D_M(vmsStab, fs(1).eNoN, fs(2).eNoN, nFn, w, Jac, fs(1).N(:,g), fs(2).N(:,g), Nwx, al, yl, dl, bfl, fN, ya_l, lR, lK, lKd)
+            //CALL USTRUCT2D_M(vmsStab, fs(1).eNoN, fs(2).eNoN, nFn, w, Jac, fs(1).N(:,g), fs(2).N(:,g), Nwx, al, yl, dl, bfl, fibers, ya_l, lR, lK, lKd)
           break;
         }
       }
@@ -289,13 +297,11 @@ void construct_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const So
         }
       }
 
-      if (g == 0 || !fs_2[1].lShpF) {
-        auto Nx = fs_2[1].Nx.rslice(g);
-        nn::gnn(fs_2[1].eNoN, nsd, nsd, Nx, xql, Nqx, Jac, ksix);
-
-        if (utils::is_zero(Jac)) {
-           throw std::runtime_error("[construct_fsi] Jacobian for element " + std::to_string(e) + " is < 0.");
-        }
+      if (vmsStab) {
+        Nqx = Nwx;
+      } else {
+        mat_fun::eigen_view_mutable(Nqx).noalias() =
+            mat_fun::eigen_view(Nwx) * mat_fun::eigen_view(lM.pressure_node_weights).transpose();
       }
       double w = fs_2[1].w(g) * Jac;
 
