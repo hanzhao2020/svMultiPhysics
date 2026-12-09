@@ -578,50 +578,6 @@ bool locate_background_fluid_trace(const ComMod& com_mod, const Vector<double>& 
 }
 
 
-void allgatherv_int(const ComMod& com_mod, const std::vector<int>& local,
-    std::vector<int>& global)
-{
-  const int nTasks = com_mod.cm.np();
-  std::vector<int> counts(nTasks, 0);
-  std::vector<int> displs(nTasks, 0);
-  int local_count = static_cast<int>(local.size());
-
-  MPI_Allgather(&local_count, 1, cm_mod::mpint, counts.data(), 1, cm_mod::mpint, com_mod.cm.com());
-
-  int total = 0;
-  for (int i = 0; i < nTasks; i++) {
-    displs[i] = total;
-    total += counts[i];
-  }
-
-  global.resize(total);
-  MPI_Allgatherv(local.data(), local_count, cm_mod::mpint, global.data(), counts.data(),
-      displs.data(), cm_mod::mpint, com_mod.cm.com());
-}
-
-
-void allgatherv_double(const ComMod& com_mod, const std::vector<double>& local,
-    std::vector<double>& global)
-{
-  const int nTasks = com_mod.cm.np();
-  std::vector<int> counts(nTasks, 0);
-  std::vector<int> displs(nTasks, 0);
-  int local_count = static_cast<int>(local.size());
-
-  MPI_Allgather(&local_count, 1, cm_mod::mpint, counts.data(), 1, cm_mod::mpint, com_mod.cm.com());
-
-  int total = 0;
-  for (int i = 0; i < nTasks; i++) {
-    displs[i] = total;
-    total += counts[i];
-  }
-
-  global.resize(total);
-  MPI_Allgatherv(local.data(), local_count, cm_mod::mpreal, global.data(), counts.data(),
-      displs.data(), cm_mod::mpreal, com_mod.cm.com());
-}
-
-
 /// @brief Send one buffer to each rank and receive one buffer from each rank.
 ///
 /// send[r] goes to rank r; the result's entry r is what rank r sent here.
@@ -759,8 +715,8 @@ const std::vector<std::vector<int>>& element_surface_facets(const consts::Elemen
 ///
 /// A facet is on the surface when exactly one solid element of the whole
 /// (partitioned) mesh has it. Facets on partition boundaries belong to one
-/// element on each of two ranks, so they are found by gathering the facets that
-/// appear once locally and dropping those that appear on two ranks.
+/// element on each of two ranks, so the facets that appear once locally are
+/// counted at a home rank and dropped when two ranks have them.
 void find_solid_surface_facets(ComMod& com_mod, const int solid_domain)
 {
   using FacetKey = std::array<int,IB_MAX_FACET_NODES>;
@@ -810,21 +766,46 @@ void find_solid_surface_facets(ComMod& com_mod, const int solid_domain)
     }
   }
 
-  std::vector<int> local_keys;
-  for (const auto& entry : local_facets) {
-    if (entry.second.count == 1) {
-      local_keys.insert(local_keys.end(), entry.first.begin(), entry.first.end());
-    }
-  }
-
-  std::map<FacetKey,int> global_count;
+  // A facet seen once here is on the surface unless another rank sees it too.
+  // Count each such facet at a home rank picked from its smallest node.
+  std::set<FacetKey> shared;
   if (!com_mod.cm.seq()) {
-    std::vector<int> all_keys;
-    allgatherv_int(com_mod, local_keys, all_keys);
-    for (size_t f = 0; f + IB_MAX_FACET_NODES <= all_keys.size(); f += IB_MAX_FACET_NODES) {
-      FacetKey key;
-      std::copy(all_keys.begin() + f, all_keys.begin() + f + IB_MAX_FACET_NODES, key.begin());
-      global_count[key]++;
+    const int nTasks = com_mod.cm.np();
+    std::vector<std::vector<int>> to_home(nTasks);
+    for (const auto& entry : local_facets) {
+      if (entry.second.count == 1) {
+        auto& buffer = to_home[entry.first[0] % nTasks];
+        buffer.insert(buffer.end(), entry.first.begin(), entry.first.end());
+      }
+    }
+    const auto at_home = exchange_with_ranks(com_mod, to_home, cm_mod::mpint);
+
+    std::map<FacetKey,int> count;
+    for (const auto& from_rank : at_home) {
+      for (size_t f = 0; f + IB_MAX_FACET_NODES <= from_rank.size(); f += IB_MAX_FACET_NODES) {
+        FacetKey key;
+        std::copy(from_rank.begin() + f, from_rank.begin() + f + IB_MAX_FACET_NODES, key.begin());
+        count[key]++;
+      }
+    }
+
+    // Send back the keys that more than one rank sent.
+    std::vector<std::vector<int>> replies(nTasks);
+    for (int r = 0; r < nTasks; r++) {
+      for (size_t f = 0; f + IB_MAX_FACET_NODES <= at_home[r].size(); f += IB_MAX_FACET_NODES) {
+        FacetKey key;
+        std::copy(at_home[r].begin() + f, at_home[r].begin() + f + IB_MAX_FACET_NODES, key.begin());
+        if (count.at(key) != 1) {
+          replies[r].insert(replies[r].end(), key.begin(), key.end());
+        }
+      }
+    }
+    for (const auto& from_rank : exchange_with_ranks(com_mod, replies, cm_mod::mpint)) {
+      for (size_t f = 0; f + IB_MAX_FACET_NODES <= from_rank.size(); f += IB_MAX_FACET_NODES) {
+        FacetKey key;
+        std::copy(from_rank.begin() + f, from_rank.begin() + f + IB_MAX_FACET_NODES, key.begin());
+        shared.insert(key);
+      }
     }
   }
 
@@ -833,7 +814,7 @@ void find_solid_surface_facets(ComMod& com_mod, const int solid_domain)
     if (entry.second.count != 1) {
       continue;
     }
-    if (!com_mod.cm.seq() && global_count.at(entry.first) != 1) {
+    if (shared.count(entry.first) != 0) {
       continue;
     }
     const auto& nodes = entry.second.nodes;
@@ -985,8 +966,13 @@ double squared_distance(const std::array<double,3>& p, const SurfaceSimplex& s)
 }
 
 
-/// @brief Gather the current solid surface from all ranks as segments (2D) or triangles (3D).
-std::vector<SurfaceSimplex> gather_solid_surface(const ComMod& com_mod)
+/// @brief Gather the current solid surface near this rank as segments (2D) or triangles (3D).
+///
+/// search_radius is the largest distance from a local fluid node at which the
+/// surface matters. Each rank shares the box around its fluid nodes grown by
+/// that radius, and a facet goes only to the ranks whose box it touches.
+std::vector<SurfaceSimplex> gather_solid_surface(const ComMod& com_mod,
+    const Vector<double>& search_radius)
 {
   const auto& ib_data = com_mod.ib;
   const int nsd = com_mod.nsd;
@@ -1011,7 +997,51 @@ std::vector<SurfaceSimplex> gather_solid_surface(const ComMod& com_mod)
   if (com_mod.cm.seq()) {
     all = std::move(local);
   } else {
-    allgatherv_double(com_mod, local, all);
+    const int nTasks = com_mod.cm.np();
+    std::array<double,6> box;
+    for (int i = 0; i < 3; i++) {
+      box[i] = std::numeric_limits<double>::max();
+      box[3 + i] = std::numeric_limits<double>::lowest();
+    }
+    for (int a = 0; a < com_mod.tnNo; a++) {
+      const double radius = search_radius(a);
+      if (radius <= 0.0) {
+        continue;
+      }
+      for (int i = 0; i < 3; i++) {
+        const double xi = i < nsd ? com_mod.x(i,a) : 0.0;
+        box[i] = std::min(box[i], xi - radius);
+        box[3 + i] = std::max(box[3 + i], xi + radius);
+      }
+    }
+    std::vector<double> boxes(6*nTasks);
+    MPI_Allgather(box.data(), 6, cm_mod::mpreal, boxes.data(), 6, cm_mod::mpreal,
+        com_mod.cm.com());
+
+    std::vector<std::vector<double>> send(nTasks);
+    for (size_t f = 0; f + stride <= local.size(); f += stride) {
+      std::array<double,3> lo, hi;
+      lo.fill(std::numeric_limits<double>::max());
+      hi.fill(std::numeric_limits<double>::lowest());
+      for (int k = 0; k < IB_MAX_FACET_NODES && !std::isnan(local[f + 3*k]); k++) {
+        for (int i = 0; i < 3; i++) {
+          lo[i] = std::min(lo[i], local[f + 3*k + i]);
+          hi[i] = std::max(hi[i], local[f + 3*k + i]);
+        }
+      }
+      for (int r = 0; r < nTasks; r++) {
+        bool touches = true;
+        for (int i = 0; i < 3 && touches; i++) {
+          touches = hi[i] >= boxes[6*r + i] && lo[i] <= boxes[6*r + 3 + i];
+        }
+        if (touches) {
+          send[r].insert(send[r].end(), local.begin() + f, local.begin() + f + stride);
+        }
+      }
+    }
+    for (const auto& from_rank : exchange_with_ranks(com_mod, send, cm_mod::mpreal)) {
+      all.insert(all.end(), from_rank.begin(), from_rank.end());
+    }
   }
 
   std::vector<SurfaceSimplex> simplices;
@@ -1075,9 +1105,13 @@ void update_vms_stabilization_field(ComMod& com_mod, const int solid_domain)
     compute_fluid_node_sizes(com_mod);
   }
 
-  const std::vector<SurfaceSimplex> surface = gather_solid_surface(com_mod);
   const int nsd = com_mod.nsd;
   const int tnNo = com_mod.tnNo;
+  Vector<double> search_radius(tnNo);
+  for (int a = 0; a < tnNo; a++) {
+    search_radius(a) = width * ib_data.vmsH(a);
+  }
+  const std::vector<SurfaceSimplex> surface = gather_solid_surface(com_mod, search_radius);
   ib_data.vmsS.resize(tnNo);
   ib_data.vmsS = 1.0;
   if (surface.empty()) {
@@ -1599,6 +1633,79 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
 }
 
 
+/// @brief For each local fluid node, the other ranks that hold it.
+///
+/// Built once: each rank sends its global node numbers to a home rank (the
+/// number modulo the rank count), and each home rank sends back who else sent
+/// the same numbers.
+const std::vector<std::vector<int>>& fluid_node_sharers(ComMod& com_mod)
+{
+  auto& ib_data = com_mod.ib;
+  if (ib_data.fluidNodeSharersBuilt &&
+      ib_data.fluidNodeSharers.size() == static_cast<std::size_t>(com_mod.tnNo)) {
+    return ib_data.fluidNodeSharers;
+  }
+
+  const int nTasks = com_mod.cm.np();
+  const int tnNo = com_mod.tnNo;
+  std::vector<std::vector<int>> to_home(nTasks);
+  for (int a = 0; a < tnNo; a++) {
+    const int global = com_mod.ltg(a);
+    to_home[global % nTasks].push_back(global);
+  }
+  const auto at_home = exchange_with_ranks(com_mod, to_home, cm_mod::mpint);
+
+  std::unordered_map<int,std::vector<int>> holders;
+  for (int r = 0; r < nTasks; r++) {
+    for (const int global : at_home[r]) {
+      holders[global].push_back(r);
+    }
+  }
+
+  // Reply with, for each number received from r, the count and the other holders.
+  std::vector<std::vector<int>> replies(nTasks);
+  for (int r = 0; r < nTasks; r++) {
+    for (const int global : at_home[r]) {
+      const auto& h = holders.at(global);
+      replies[r].push_back(static_cast<int>(h.size()) - 1);
+      for (const int other : h) {
+        if (other != r) {
+          replies[r].push_back(other);
+        }
+      }
+    }
+  }
+  const auto answers = exchange_with_ranks(com_mod, replies, cm_mod::mpint);
+
+  ib_data.fluidNodeSharers.assign(tnNo, {});
+  std::vector<int> pos(nTasks, 0);
+  for (int a = 0; a < tnNo; a++) {
+    const int home = com_mod.ltg(a) % nTasks;
+    const auto& answer = answers[home];
+    const int n = answer[pos[home]++];
+    ib_data.fluidNodeSharers[a].assign(answer.begin() + pos[home], answer.begin() + pos[home] + n);
+    pos[home] += n;
+  }
+  ib_data.fluidNodeSharersBuilt = true;
+  return ib_data.fluidNodeSharers;
+}
+
+
+/// @brief Number of ints in the exact-graph record that starts at records[pos].
+///
+/// A record is eNoN followed, for each element node, by (fluid element owner
+/// rank, support size, support nodes).
+int exact_record_length(const std::vector<int>& records, const int pos)
+{
+  const int eNoN = records[pos];
+  int length = 1;
+  for (int a = 0; a < eNoN; a++) {
+    length += 2 + records[pos + length + 1];
+  }
+  return length;
+}
+
+
 void add_exact_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
     const int solid_domain, int& mnnzeic, Array<int>& uInd)
 {
@@ -1614,6 +1721,7 @@ void add_exact_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
       local_records.push_back(ib_mesh.eNoN);
       for (int a = 0; a < ib_mesh.eNoN; a++) {
         const auto& row = ib_data.ifemCoupling[ib_mesh.IEN(a,e)];
+        local_records.push_back(row.fluidElemOwnerRank);
         local_records.push_back(row.fluidGlobalNodes.size());
         for (int n = 0; n < row.fluidGlobalNodes.size(); n++) {
           local_records.push_back(row.fluidGlobalNodes(n));
@@ -1622,14 +1730,91 @@ void add_exact_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
     }
   }
 
-  std::vector<int> records;
-  allgatherv_int(com_mod, local_records, records);
-
+  // Each rank adds the rows it holds, so a record goes to every rank holding a
+  // node of its supports. A support lies in one fluid element, so that
+  // element's owner holds it and knows its other holders: send each record to
+  // the owners first, and let them pass it on.
+  const int nTasks = com_mod.cm.np();
+  const int rank = com_mod.cm.idcm();
+  const auto& sharers = fluid_node_sharers(com_mod);
+  std::vector<std::vector<int>> to_owners(nTasks);
   int pos = 0;
-  while (pos < records.size()) {
+  int record_id = 0;
+  while (pos < static_cast<int>(local_records.size())) {
+    const int length = exact_record_length(local_records, pos);
+    std::vector<int> owners;
+    for (int k = pos + 1, a = 0; a < local_records[pos]; a++) {
+      const int owner = local_records[k];
+      if (local_records[k + 1] > 0 && std::find(owners.begin(), owners.end(), owner) == owners.end()) {
+        owners.push_back(owner);
+      }
+      k += 2 + local_records[k + 1];
+    }
+    for (const int owner : owners) {
+      to_owners[owner].push_back(rank);
+      to_owners[owner].push_back(record_id);
+      to_owners[owner].insert(to_owners[owner].end(), local_records.begin() + pos,
+          local_records.begin() + pos + length);
+    }
+    pos += length;
+    record_id++;
+  }
+  const auto at_owners = exchange_with_ranks(com_mod, to_owners, cm_mod::mpint);
+
+  std::vector<std::vector<int>> to_holders(nTasks);
+  for (const auto& from_rank : at_owners) {
+    int p = 0;
+    while (p < static_cast<int>(from_rank.size())) {
+      const int length = 2 + exact_record_length(from_rank, p + 2);
+      std::vector<int> holders{rank};
+      for (int k = p + 3, a = 0; a < from_rank[p + 2]; a++) {
+        const int owner = from_rank[k];
+        const int n_support = from_rank[k + 1];
+        if (owner == rank) {
+          for (int n = 0; n < n_support; n++) {
+            const int local = columns.local_node(from_rank[k + 2 + n]);
+            if (local < 0) {
+              throw std::runtime_error("[ib::add_exact_ifem_graph_entries] Fluid element owner "
+                  "does not hold support node " + std::to_string(from_rank[k + 2 + n]) + ".");
+            }
+            for (const int r : sharers[local]) {
+              if (std::find(holders.begin(), holders.end(), r) == holders.end()) {
+                holders.push_back(r);
+              }
+            }
+          }
+        }
+        k += 2 + n_support;
+      }
+      for (const int r : holders) {
+        to_holders[r].insert(to_holders[r].end(), from_rank.begin() + p, from_rank.begin() + p + length);
+      }
+      p += length;
+    }
+  }
+  const auto at_holders = exchange_with_ranks(com_mod, to_holders, cm_mod::mpint);
+
+  // A record can arrive from several owners; keep one copy. Adding them in
+  // (sending rank, element) order registers column-only ghosts in the order an
+  // all-gather would.
+  std::map<std::pair<int,int>,std::vector<int>> received;
+  for (const auto& from_rank : at_holders) {
+    int p = 0;
+    while (p < static_cast<int>(from_rank.size())) {
+      const int length = 2 + exact_record_length(from_rank, p + 2);
+      received.emplace(std::make_pair(from_rank[p], from_rank[p + 1]),
+          std::vector<int>(from_rank.begin() + p + 2, from_rank.begin() + p + length));
+      p += length;
+    }
+  }
+
+  for (const auto& entry : received) {
+    const auto& records = entry.second;
+    pos = 0;
     const int eNoN = records[pos++];
     std::vector<std::vector<int>> global_supports(eNoN);
     for (int a = 0; a < eNoN; a++) {
+      pos++;
       const int n_support = records[pos++];
       global_supports[a].resize(n_support);
       for (int n = 0; n < n_support; n++) {

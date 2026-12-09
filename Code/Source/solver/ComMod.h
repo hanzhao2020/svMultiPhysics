@@ -1524,6 +1524,12 @@ class ibType
     /// @brief Whether dirMask has been built.
     bool dirMaskBuilt = false;
 
+    /// @brief For each local fluid node, the other ranks that hold it.
+    std::vector<std::vector<int>> fluidNodeSharers;
+
+    /// @brief Whether fluidNodeSharers has been built.
+    bool fluidNodeSharersBuilt = false;
+
     /// @brief Velocity (new)
     Array<double> Yb;
 
