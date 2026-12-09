@@ -1272,9 +1272,6 @@ class eqType
 
     /// @brief Immersed-method equation options.
     bool immersed_method = false;
-    std::string immersed_method_type;
-    std::string immersed_coupling_method;
-    std::string immersed_interpolation;
     int immersed_fluid_domain = -1;
     int immersed_solid_domain = -1;
 
@@ -1410,11 +1407,9 @@ class ifemCouplingType
     /// @brief For a remote row, the rank of the immersed-node copy that asked for it.
     int solidRank = -1;
 
-    /// @brief Background fluid local solver node IDs used by current assembly.
+    /// @brief Matrix column of each background fluid element node: a local
+    /// node, or tnNo plus the index of a column-only ghost.
     Vector<int> fluidNodes;
-
-    /// @brief Background fluid local solver node IDs.
-    Vector<int> fluidLocalNodes;
 
     /// @brief Background fluid global solution node IDs.
     Vector<int> fluidGlobalNodes;

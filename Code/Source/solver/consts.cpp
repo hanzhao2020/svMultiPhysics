@@ -336,3 +336,4 @@ const std::map<std::string,SolverType> solver_name_to_type
 
 
 };
+

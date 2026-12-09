@@ -414,6 +414,8 @@ SetEquationPropertiesMapType set_equation_props = {
 {
   using namespace consts;
   auto& com_mod = simulation->get_com_mod();
+  svmp::throw_if<svmp::ParseException>(!eq_params->immersed_method.defined(),
+      "The immersed_FSI equation requires an Immersed_method element.");
   lEq.phys = consts::EquationType::phys_immersed_FSI;
   com_mod.ibFlag = true;
   com_mod.mvMsh = false;
@@ -743,3 +745,4 @@ SetEquationPropertiesMapType set_equation_props = {
 
 } },
 };
+

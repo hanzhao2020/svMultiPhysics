@@ -704,7 +704,7 @@ void ImmersedMethodParameters::set_values(tinyxml2::XMLElement* xml_elem)
         coupling_method.set(std::string(item->GetText()));
       } else {
         svmp::raise<svmp::ParseException>(
-            "Immersed_method requires type attribute.");
+            "Coupling_method requires a value or type attribute.");
       }
     } else if (name == interpolation.name()) {
       const char* interpolation_type = item->Attribute("type");
@@ -2884,7 +2884,7 @@ void EquationParameters::print_parameters() {
 
   immersed_method.print_parameters();
 
-  //stimulus.print_parameters();
+  // stimulus.print_parameters();
 
   for (auto &output : outputs) {
     output->print_parameters();

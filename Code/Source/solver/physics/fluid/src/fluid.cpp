@@ -15,7 +15,6 @@
 #include "uris.h"
 
 #include <array>
-#include <cmath>
 #include <iomanip>
 #include <math.h>
 
@@ -555,6 +554,7 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
     if (cPhys != EquationType::phys_fluid) {
       continue;
     }
+    
     double brinkman_inverse_permeability = eq.dmn[cDmn].prop.at(PhysicalPropertyType::brinkman_inverse_permeability);
 
     //  Update shape functions for NURBS
@@ -576,8 +576,6 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
         yl(i,a) = Yg(i,Ac);
       }
     }
-
-    // std::cout << "[construct_fluid] check point 5" << std::endl;
 
     // Initialize residual and tangents
     lR = 0.0;
@@ -744,10 +742,7 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
 
     } // g: loop
 
-
     eq.linear_algebra->assemble(com_mod, eNoN, ptr, lK, lR);
-
-
     if (com_mod.risFlag) {
       if (!std::all_of(com_mod.ris.clsFlg.begin(), com_mod.ris.clsFlg.end(), [](bool v) { return v; })) {
         ris::doassem_ris(com_mod, eNoN, ptr, lK, lR);
@@ -2100,8 +2095,8 @@ void fluid_3d_m(ComMod& com_mod, const int vmsFlag, const int eNoNw, const int e
   //
   double updu[3][3][maxNoN] = {};
   double uNx[maxNoN] = {};
-  double upNx[maxNoN] = {};
-  double uaNx[maxNoN] = {};
+  double upNx[maxNoN] = {}; 
+  double uaNx[maxNoN] = {}; 
 
   for (int a = 0; a < eNoNw; a++) {
     lR(0,a) = lR(0,a) + wr*Nw(a)*rV[0] + w*(Nwx(0,a)*rM[0][0] + Nwx(1,a)*rM[1][0] + Nwx(2,a)*rM[2][0]);

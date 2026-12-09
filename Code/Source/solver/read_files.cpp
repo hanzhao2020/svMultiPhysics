@@ -1721,9 +1721,15 @@ void read_eq(Simulation* simulation, EquationParameters* eq_params, eqType& lEq)
   lEq.expl_geom_cpl = eq_params->explicit_geometric_coupling.value();
   lEq.immersed_method = eq_params->immersed_method.defined();
   if (lEq.immersed_method) {
-    lEq.immersed_method_type = eq_params->immersed_method.type.value();
-    lEq.immersed_coupling_method = eq_params->immersed_method.coupling_method.value();
-    lEq.immersed_interpolation = eq_params->immersed_method.interpolation.value();
+    const auto& immersed = eq_params->immersed_method;
+    svmp::throw_if<svmp::NotImplementedException>(immersed.type.value() != "IFEM",
+        "Immersed_method type '" + immersed.type.value() + "' is not supported; use 'IFEM'.");
+    svmp::throw_if<svmp::NotImplementedException>(immersed.coupling_method.value() != "monolithic",
+        "Immersed_method Coupling_method '" + immersed.coupling_method.value() +
+        "' is not supported; use 'monolithic'.");
+    svmp::throw_if<svmp::NotImplementedException>(immersed.interpolation.value() != "FE",
+        "Immersed_method Interpolation '" + immersed.interpolation.value() +
+        "' is not supported; use 'FE'.");
     lEq.immersed_fluid_domain = eq_params->immersed_method.background_fluid_domain.value();
     lEq.immersed_solid_domain = eq_params->immersed_method.immersed_solid_domain.value();
     lEq.immersed_vms_stabilization_s = eq_params->immersed_method.vms_stabilization_s.value();

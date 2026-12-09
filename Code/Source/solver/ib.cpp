@@ -3,6 +3,8 @@
 
 #include "ib.h"
 
+#include "Core/Exception.h"
+
 #include "all_fun.h"
 #include "lhsa.h"
 #include "mat_fun.h"
@@ -29,15 +31,14 @@
 
 namespace ib {
 
-constexpr int IFEM_GRAPH_ELEMENT_RING_LAYERS = 0;
-
 /// @brief Most corner nodes on a solid element facet (quadrilateral faces).
 constexpr int IB_MAX_FACET_NODES = 4;
 
 namespace {
 
 /// @brief Check whether a mesh has any element in the given domain.
-bool mesh_has_domain(const mshType& mesh, const int domain_id) {
+bool mesh_has_domain(const mshType& mesh, const int domain_id)
+{
   for (int e = 0; e < mesh.nEl; e++) {
     if (mesh.eId.size() != 0 && utils::btest(mesh.eId(e), domain_id)) {
       return true;
@@ -47,6 +48,22 @@ bool mesh_has_domain(const mshType& mesh, const int domain_id) {
 }
 
 
+/// @brief Background fluid and immersed solid domain IDs of the immersed equation (-1 if none).
+void immersed_domains(const ComMod& com_mod, int& fluid_domain, int& solid_domain)
+{
+  fluid_domain = -1;
+  solid_domain = -1;
+  for (const auto& eq : com_mod.eq) {
+    if (eq.immersed_method) {
+      fluid_domain = eq.immersed_fluid_domain;
+      solid_domain = eq.immersed_solid_domain;
+      return;
+    }
+  }
+}
+
+
+/// @brief Global node number of a local node.
 int local_to_global_node(const ComMod& com_mod, const int local_node)
 {
   if (local_node >= 0 && local_node < com_mod.ltg.size()) {
@@ -111,6 +128,7 @@ class MatrixColumns
 };
 
 
+/// @brief Global number of a local element, in the distributed element order.
 int local_to_global_element(const ComMod& com_mod, const mshType& mesh, const int elem)
 {
   const int rank = com_mod.cm.idcm();
@@ -121,6 +139,7 @@ int local_to_global_element(const ComMod& com_mod, const mshType& mesh, const in
 }
 
 
+/// @brief Set a trace to fluid element elem of this rank with shape functions N.
 void set_fluid_trace_nodes(const ComMod& com_mod, const mshType& mesh, const int elem,
     const Vector<double>& N, ifemCouplingType& trace)
 {
@@ -129,20 +148,19 @@ void set_fluid_trace_nodes(const ComMod& com_mod, const mshType& mesh, const int
   trace.fluidElemGlobal = local_to_global_element(com_mod, mesh, elem);
   trace.fluidElemOwnerRank = com_mod.cm.idcm();
   trace.fluidNodes.resize(eNoN);
-  trace.fluidLocalNodes.resize(eNoN);
   trace.fluidGlobalNodes.resize(eNoN);
   trace.N.resize(eNoN);
 
   for (int a = 0; a < eNoN; a++) {
     const int local_node = mesh.IEN(a,elem);
     trace.fluidNodes(a) = local_node;
-    trace.fluidLocalNodes(a) = local_node;
     trace.fluidGlobalNodes(a) = local_to_global_node(com_mod, local_node);
     trace.N(a) = N(a);
   }
 }
 
 
+/// @brief Mark a trace as not located in the fluid mesh.
 void clear_fluid_trace_nodes(ifemCouplingType& trace)
 {
   trace.fluidMesh = -1;
@@ -150,15 +168,16 @@ void clear_fluid_trace_nodes(ifemCouplingType& trace)
   trace.fluidElemGlobal = -1;
   trace.fluidElemOwnerRank = -1;
   trace.fluidNodes.clear();
-  trace.fluidLocalNodes.clear();
   trace.fluidGlobalNodes.clear();
   trace.N.clear();
 }
 
 
-// First-order FE interpolation must not extrapolate into a neighboring cell.
-// get_nnx's general 1e-4 acceptance margin is too wide here: cached traces on
-// different ranks can otherwise represent different interpolation operators.
+/// @brief Whether a fluid element is first order.
+///
+/// First-order FE interpolation must not extrapolate into a neighboring cell.
+/// get_nnx's general 1e-4 acceptance margin is too wide here: cached traces on
+/// different ranks can otherwise represent different interpolation operators.
 bool first_order_fluid_element(const mshType& mesh)
 {
   using namespace consts;
@@ -166,6 +185,7 @@ bool first_order_fluid_element(const mshType& mesh)
       mesh.eType == ElementType::TET4 || mesh.eType == ElementType::HEX8;
 }
 
+/// @brief Evaluate the shape functions N of fluid element e at x; false if x is outside it.
 bool evaluate_fluid_trace(const ComMod& com_mod, const mshType& mesh, const int e,
     const Vector<double>& x, Vector<double>& N)
 {
@@ -502,6 +522,7 @@ void remove_solid_dirichlet_dofs(const ComMod& com_mod, const Vector<int>& ib_no
   }
 }
 
+/// @brief Key that is the same for traces in the same fluid element on any rank.
 std::vector<int> fluid_trace_key(const ifemCouplingType& trace)
 {
   std::vector<int> key(trace.fluidGlobalNodes.begin(), trace.fluidGlobalNodes.end());
@@ -705,8 +726,8 @@ const std::vector<std::vector<int>>& element_surface_facets(const consts::Elemen
     case ElementType::WDG:
       return wedge;
     default:
-      throw std::runtime_error("[ib] VMS_stabilization_s does not support immersed solid element type " +
-          std::to_string(static_cast<int>(type)) + ".");
+      svmp::raise<svmp::NotImplementedException>("VMS_stabilization_s does not support immersed "
+          "solid element type " + std::to_string(static_cast<int>(type)) + ".");
   }
 }
 
@@ -736,8 +757,8 @@ void find_solid_surface_facets(ComMod& com_mod, const int solid_domain)
       continue;
     }
     if (consts::element_dimension.at(ib_mesh.eType) != nsd) {
-      throw std::runtime_error("[ib] VMS_stabilization_s requires immersed solid elements with the "
-          "same dimension as the fluid.");
+      svmp::raise<svmp::NotImplementedException>("VMS_stabilization_s requires immersed solid "
+          "elements with the same dimension as the fluid.");
     }
 
     const auto& facets = element_surface_facets(ib_mesh.eType);
@@ -878,18 +899,21 @@ void compute_fluid_node_sizes(ComMod& com_mod)
 
 
 /// @brief A segment (2 vertices) or triangle (3 vertices) of the solid surface, in 3D coordinates.
-struct SurfaceSimplex {
+struct SurfaceSimplex
+{
   int n = 0;
   std::array<std::array<double,3>,3> v{};
 };
 
 
+/// @brief Difference of two 3D vectors.
 std::array<double,3> sub3(const std::array<double,3>& a, const std::array<double,3>& b)
 {
   return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
 }
 
 
+/// @brief Dot product of two 3D vectors.
 double dot3(const std::array<double,3>& a, const std::array<double,3>& b)
 {
   return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
@@ -1162,8 +1186,8 @@ void update_vms_stabilization_field(ComMod& com_mod, const int solid_domain)
   };
   for (int i = 0; i < 3; i++) {
     if (cell_index(hi[i] + cell, i) >= GRID_RANGE) {
-      throw std::runtime_error("[ib] The immersed solid surface is too large for the "
-          "VMS_stabilization_s search grid.");
+      svmp::raise<svmp::CoreException>("The immersed solid surface is too large for the "
+          "VMS_stabilization_s search grid.", svmp::StatusCode::ResourceExhausted);
     }
   }
 
@@ -1325,7 +1349,7 @@ void resolve_missed_coupling_rows_parallel(ComMod& com_mod, const int fluid_doma
       meta.push_back(trace.fluidElemOwnerRank);
       meta.push_back(n_nodes);
       for (int a = 0; a < n_nodes; a++) {
-        meta.push_back(trace.fluidLocalNodes(a));
+        meta.push_back(trace.fluidNodes(a));
       }
       for (int a = 0; a < n_nodes; a++) {
         meta.push_back(trace.fluidGlobalNodes(a));
@@ -1369,12 +1393,10 @@ void resolve_missed_coupling_rows_parallel(ComMod& com_mod, const int fluid_doma
       row.fluidElemGlobal = fluid_elem_global;
       row.fluidElemOwnerRank = fluid_elem_owner;
       row.fluidNodes.resize(n_nodes);
-      row.fluidLocalNodes.resize(n_nodes);
       row.fluidGlobalNodes.resize(n_nodes);
       row.N.resize(n_nodes);
       for (int a = 0; a < n_nodes; a++) {
         row.fluidNodes(a) = meta[local_pos + a];
-        row.fluidLocalNodes(a) = meta[local_pos + a];
         row.fluidGlobalNodes(a) = meta[global_pos + a];
         row.N(a) = answers_N[src][n_pos + a];
       }
@@ -1389,7 +1411,7 @@ void resolve_missed_coupling_rows_parallel(ComMod& com_mod, const int fluid_doma
     for (const int ib_node : picked[src]) {
       const auto it = found.find({src, ib_node});
       if (it == found.end()) {
-        throw std::runtime_error("[ib] Rank " + std::to_string(src) +
+        svmp::raise<svmp::InternalErrorException>("Rank " + std::to_string(src) +
             " picked an IFEM trace that rank " + std::to_string(rank) + " did not send.");
       }
       if (it->second.fluidElemOwnerRank == rank) {
@@ -1401,81 +1423,14 @@ void resolve_missed_coupling_rows_parallel(ComMod& com_mod, const int fluid_doma
 }
 
 
-std::vector<int> collect_fluid_graph_nodes(ComMod& com_mod, const int fluid_domain,
-    const ifemCouplingType& row, std::vector<std::vector<std::vector<int>>>& fluid_mesh_neighbors,
-    std::vector<int>& fluid_mesh_neighbors_built)
+/// @brief Matrix columns of the fluid element nodes of a locally owned trace.
+std::vector<int> fluid_graph_nodes(const ifemCouplingType& row)
 {
-  const int fluid_mesh_id = row.fluidMesh;
-  const auto& fluid_mesh = com_mod.msh[fluid_mesh_id];
-  std::vector<int> graph_nodes;
-
-  if (fluid_mesh_neighbors_built[fluid_mesh_id] == 0) {
-    std::vector<std::vector<int>> node_to_elements(com_mod.tnNo);
-    fluid_mesh_neighbors[fluid_mesh_id].resize(fluid_mesh.nEl);
-
-    for (int e = 0; e < fluid_mesh.nEl; e++) {
-      if (fluid_mesh.eId.size() == 0 || !utils::btest(fluid_mesh.eId(e), fluid_domain)) {
-        continue;
-      }
-      for (int a = 0; a < fluid_mesh.eNoN; a++) {
-        node_to_elements[fluid_mesh.IEN(a,e)].push_back(e);
-      }
-    }
-
-    for (int e = 0; e < fluid_mesh.nEl; e++) {
-      if (fluid_mesh.eId.size() == 0 || !utils::btest(fluid_mesh.eId(e), fluid_domain)) {
-        continue;
-      }
-      for (int a = 0; a < fluid_mesh.eNoN; a++) {
-        const int fluid_node = fluid_mesh.IEN(a,e);
-        for (const int neighbor : node_to_elements[fluid_node]) {
-          if (neighbor != e &&
-              std::find(fluid_mesh_neighbors[fluid_mesh_id][e].begin(),
-                  fluid_mesh_neighbors[fluid_mesh_id][e].end(), neighbor) ==
-                  fluid_mesh_neighbors[fluid_mesh_id][e].end()) {
-            fluid_mesh_neighbors[fluid_mesh_id][e].push_back(neighbor);
-          }
-        }
-      }
-    }
-
-    fluid_mesh_neighbors_built[fluid_mesh_id] = 1;
-  }
-
-  std::vector<int> frontier{row.fluidElem};
-  std::vector<int> visited(fluid_mesh.nEl, 0);
-  visited[row.fluidElem] = 1;
-
-  for (int layer = 0; layer <= IFEM_GRAPH_ELEMENT_RING_LAYERS && !frontier.empty(); layer++) {
-    std::vector<int> next_frontier;
-
-    for (const int e : frontier) {
-      for (int a = 0; a < fluid_mesh.eNoN; a++) {
-        const int fluid_node = fluid_mesh.IEN(a,e);
-        if (std::find(graph_nodes.begin(), graph_nodes.end(), fluid_node) == graph_nodes.end()) {
-          graph_nodes.push_back(fluid_node);
-        }
-      }
-
-      if (layer == IFEM_GRAPH_ELEMENT_RING_LAYERS) {
-        continue;
-      }
-
-      for (const int neighbor : fluid_mesh_neighbors[fluid_mesh_id][e]) {
-        if (visited[neighbor] == 0) {
-          visited[neighbor] = 1;
-          next_frontier.push_back(neighbor);
-        }
-      }
-    }
-
-    frontier = std::move(next_frontier);
-  }
-
-  return graph_nodes;
+  return std::vector<int>(row.fluidNodes.begin(), row.fluidNodes.end());
 }
 
 
+/// @brief Couple the owned rows of an element's supports to all of its supports.
 void add_ifem_graph_entries(ComMod& com_mod, const std::vector<std::vector<int>>& supports,
     const std::vector<int>& owned_rows, int& mnnzeic, Array<int>& uInd)
 {
@@ -1504,14 +1459,7 @@ void add_ifem_graph_entries(ComMod& com_mod, const std::vector<std::vector<int>>
 }
 
 
-void add_ifem_graph_entries(ComMod& com_mod, const std::vector<std::vector<int>>& supports,
-    int& mnnzeic, Array<int>& uInd)
-{
-  std::vector<int> owned_rows(supports.size(), 1);
-  add_ifem_graph_entries(com_mod, supports, owned_rows, mnnzeic, uInd);
-}
-
-
+/// @brief Matrix columns of global fluid nodes.
 std::vector<int> map_support_to_matrix_columns(MatrixColumns& columns,
     const std::vector<int>& global_support)
 {
@@ -1526,6 +1474,7 @@ std::vector<int> map_support_to_matrix_columns(MatrixColumns& columns,
 }
 
 
+/// @brief Fluid owner ranks of an element's rows, each once.
 std::vector<int> unique_fluid_owners(const std::vector<const ifemCouplingType*>& rows)
 {
   std::vector<int> owners;
@@ -1538,6 +1487,8 @@ std::vector<int> unique_fluid_owners(const std::vector<const ifemCouplingType*>&
 }
 
 
+/// @brief Add graph entries for solid elements whose rows this rank owns but
+/// another rank holds.
 void add_remote_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
     const int solid_domain,
     const std::unordered_map<int, std::vector<int>>& remote_graph_nodes,
@@ -1588,7 +1539,7 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
 
   int pos = 0;
   while (pos < records.size()) {
-    const int fluid_owner = records[pos++];
+    pos++;  // The fluid owner, which is this rank.
     const int eNoN = records[pos++];
     std::vector<int> ib_global_nodes(eNoN);
     std::vector<int> row_owners(eNoN);
@@ -1603,10 +1554,6 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
       }
     }
 
-    if (fluid_owner != rank) {
-      continue;
-    }
-
     std::vector<std::vector<int>> supports;
     std::vector<int> owned_rows(eNoN, 0);
     supports.reserve(eNoN);
@@ -1617,8 +1564,8 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
       if (row_owners[a] == rank) {
         const auto it = remote_graph_nodes.find(ib_global_nodes[a]);
         if (it == remote_graph_nodes.end()) {
-          throw std::runtime_error("[ib::add_remote_ifem_graph_entries] Missing remote IFEM "
-              "trace for immersed node " + std::to_string(ib_global_nodes[a]) + ".");
+          svmp::raise<svmp::InternalErrorException>("Missing remote IFEM trace for immersed node " +
+              std::to_string(ib_global_nodes[a]) + ".");
         }
         owned_rows[a] = 1;
         supports.push_back(it->second);
@@ -1706,6 +1653,8 @@ int exact_record_length(const std::vector<int>& records, const int pos)
 }
 
 
+/// @brief Add the coupling entries of every solid element to each rank that
+/// holds a row of its supports.
 void add_exact_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
     const int solid_domain, int& mnnzeic, Array<int>& uInd)
 {
@@ -1774,8 +1723,8 @@ void add_exact_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
           for (int n = 0; n < n_support; n++) {
             const int local = columns.local_node(from_rank[k + 2 + n]);
             if (local < 0) {
-              throw std::runtime_error("[ib::add_exact_ifem_graph_entries] Fluid element owner "
-                  "does not hold support node " + std::to_string(from_rank[k + 2 + n]) + ".");
+              svmp::raise<svmp::InternalErrorException>("Fluid element owner does not hold "
+                  "support node " + std::to_string(from_rank[k + 2 + n]) + ".");
             }
             for (const int r : sharers[local]) {
               if (std::find(holders.begin(), holders.end(), r) == holders.end()) {
@@ -1841,8 +1790,10 @@ void add_exact_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
 }
 
 
-// Apply only the trace selected by the receiving solid copy. A node on a
-// partition boundary can have several valid point-location responses.
+/// @brief Interpolate a field from remote fluid elements to the solid nodes.
+///
+/// Only the trace the receiving solid copy selected is applied: a node on a
+/// partition boundary can have several valid point-location responses.
 void project_remote_fluid_field_to_solid(ComMod& com_mod, const Array<double>& field,
     Array<double>& projected)
 {
@@ -1854,7 +1805,7 @@ void project_remote_fluid_field_to_solid(ComMod& com_mod, const Array<double>& f
   std::vector<std::vector<double>> send_values(nTasks);
   for (const auto& row : ib_data.ifemRemoteCoupling) {
     if (row.solidRank < 0 || row.solidRank >= nTasks) {
-      throw std::runtime_error("[ib] Remote IFEM trace for immersed node " +
+      svmp::raise<svmp::InternalErrorException>("Remote IFEM trace for immersed node " +
           std::to_string(row.ibGlobalNode) + " has no requesting rank.");
     }
     auto& local_meta = send_meta[row.solidRank];
@@ -1903,12 +1854,13 @@ void project_remote_fluid_field_to_solid(ComMod& com_mod, const Array<double>& f
   for (const auto& row : ib_data.ifemCoupling) {
     if (row.fluidElemOwnerRank >= 0 && row.fluidElemOwnerRank != com_mod.cm.idcm() &&
         received[row.ibNode] == 0) {
-      throw std::runtime_error("[ib] Missing remote projection for selected IFEM trace at node " +
-          std::to_string(row.ibGlobalNode) + ".");
+      svmp::raise<svmp::InternalErrorException>("Missing remote projection for the IFEM trace "
+          "of immersed node " + std::to_string(row.ibGlobalNode) + ".");
     }
   }
 }
 
+/// @brief Interpolate remote fluid acceleration and velocity to the solid nodes.
 void project_remote_fluid_state_to_solid(ComMod& com_mod, const Array<double>& Ag,
     const Array<double>& Yg)
 {
@@ -1917,6 +1869,7 @@ void project_remote_fluid_state_to_solid(ComMod& com_mod, const Array<double>& A
 }
 
 
+/// @brief Position of (row_node, col_node) in the sparse matrix, or -1.
 int find_sparse_matrix_entry(const ComMod& com_mod, const int row_node, const int col_node)
 {
   int left = com_mod.rowPtr(row_node);
@@ -1938,6 +1891,7 @@ int find_sparse_matrix_entry(const ComMod& com_mod, const int row_node, const in
 }
 
 
+/// @brief Add C^T R_s and C^T K_s C of one solid element to the owned fluid rows.
 void add_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<const ifemCouplingType*>& rows,
     const std::vector<int>& owned_rows, const Array<double>& lR, const Array3<double>& lK)
 {
@@ -1969,12 +1923,9 @@ void add_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<const ifemCoupl
           const int matrix_ptr = find_sparse_matrix_entry(com_mod, fluid_A, fluid_B);
 
           if (matrix_ptr < 0) {
-            throw std::runtime_error("[ib::construct_immersed_fsi] Missing sparse matrix entry "
-                "for IFEM projected tangent: row=" + std::to_string(fluid_A) +
-                ", column=" + std::to_string(fluid_B) +
-                ", local_nodes=" + std::to_string(com_mod.tnNo) +
-                ", remote_columns=" +
-                std::to_string(com_mod.ifemColumnGlobalNodes.size()) + ".");
+            svmp::raise<svmp::InternalErrorException>("Missing sparse matrix entry for the "
+                "projected solid tangent: row " + std::to_string(fluid_A) + ", column " +
+                std::to_string(fluid_B) + ".");
           }
 
           for (int j = 0; j < nsd; j++) {
@@ -1989,29 +1940,21 @@ void add_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<const ifemCoupl
 }
 
 
-void add_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<const ifemCouplingType*>& rows,
-    const Array<double>& lR, const Array3<double>& lK)
-{
-  std::vector<int> owned_rows(rows.size(), 1);
-  add_ifem_spread_to_fluid(com_mod, rows, owned_rows, lR, lK);
-}
-
-
+/// @brief Copy of a remote row with its fluid nodes mapped to this rank's columns.
 ifemCouplingType make_column_row_on_rank(MatrixColumns& columns, const ifemCouplingType& row)
 {
   ifemCouplingType local_row = row;
   local_row.fluidNodes.resize(row.fluidGlobalNodes.size());
-  local_row.fluidLocalNodes.resize(row.fluidGlobalNodes.size());
   for (int a = 0; a < row.fluidGlobalNodes.size(); a++) {
     const int column = columns.column(row.fluidGlobalNodes(a));
     local_row.fluidNodes(a) = column;
-    local_row.fluidLocalNodes(a) = column;
   }
 
   return local_row;
 }
 
 
+/// @brief Send solid element contributions to their fluid owner ranks and add them there.
 void add_remote_ifem_spread_to_fluid(ComMod& com_mod, MatrixColumns& columns,
     const std::vector<int>& local_meta, const std::vector<double>& local_values)
 {
@@ -2036,27 +1979,19 @@ void add_remote_ifem_spread_to_fluid(ComMod& com_mod, MatrixColumns& columns,
   int meta_pos = 0;
   int value_pos = 0;
   while (meta_pos < meta.size()) {
-    const int fluid_owner = meta[meta_pos++];
+    meta_pos++;  // The fluid owner, which is this rank.
     const int eNoN = meta[meta_pos++];
     std::vector<int> ib_global_nodes(eNoN);
     std::vector<int> row_owners(eNoN);
     std::vector<std::vector<int>> global_supports(eNoN);
-    int n_shape_values = 0;
     for (int a = 0; a < eNoN; a++) {
       ib_global_nodes[a] = meta[meta_pos++];
       row_owners[a] = meta[meta_pos++];
       const int n_support = meta[meta_pos++];
-      n_shape_values += n_support;
       global_supports[a].resize(n_support);
       for (int n = 0; n < n_support; n++) {
         global_supports[a][n] = meta[meta_pos++];
       }
-    }
-
-    const int n_values = n_shape_values + nsd*eNoN + nsd*nsd*eNoN*eNoN;
-    if (fluid_owner != rank) {
-      value_pos += n_values;
-      continue;
     }
 
     std::vector<std::vector<double>> shape_values(eNoN);
@@ -2079,8 +2014,8 @@ void add_remote_ifem_spread_to_fluid(ComMod& com_mod, MatrixColumns& columns,
       if (row_owners[a] == rank) {
         const auto it = remote_rows.find(ib_global_node);
         if (it == remote_rows.end()) {
-          throw std::runtime_error("[ib::add_remote_ifem_spread_to_fluid] Missing remote IFEM "
-              "trace for immersed node " + std::to_string(ib_global_node) + ".");
+          svmp::raise<svmp::InternalErrorException>("Missing remote IFEM trace for immersed node " +
+              std::to_string(ib_global_node) + ".");
         }
         owned_rows[a] = 1;
         rows[a] = it->second;
@@ -2090,13 +2025,11 @@ void add_remote_ifem_spread_to_fluid(ComMod& com_mod, MatrixColumns& columns,
       auto& row = column_rows[a];
       row.ibGlobalNode = ib_global_node;
       row.fluidNodes.resize(global_supports[a].size());
-      row.fluidLocalNodes.resize(global_supports[a].size());
       row.fluidGlobalNodes.resize(global_supports[a].size());
       row.N.resize(global_supports[a].size());
       for (int n = 0; n < global_supports[a].size(); n++) {
         const int column = columns.column(global_supports[a][n]);
         row.fluidNodes(n) = column;
-        row.fluidLocalNodes(n) = column;
         row.fluidGlobalNodes(n) = global_supports[a][n];
         row.N(n) = shape_values[a][n];
       }
@@ -2136,6 +2069,7 @@ struct ArtificialFluid
   double density = 0.0;
 };
 
+/// @brief Background fluid domain and density for the artificial fluid term.
 ArtificialFluid find_artificial_fluid(const eqType& eq, const int fluid_domain)
 {
   ArtificialFluid fluid;
@@ -2147,8 +2081,8 @@ ArtificialFluid find_artificial_fluid(const eqType& eq, const int fluid_domain)
       return fluid;
     }
   }
-  throw std::runtime_error("[ib::construct_immersed_fsi] No fluid domain with id " +
-      std::to_string(fluid_domain) + " was found for the immersed method.");
+  svmp::raise<svmp::ParseException>("No fluid domain with ID " + std::to_string(fluid_domain) +
+      " was found for Background_fluid_domain.");
 }
 
 /// @brief Subtract the work of the artificial fluid in the overlap from the
@@ -2195,8 +2129,8 @@ void subtract_artificial_fluid(const ComMod& com_mod, const ArtificialFluid& flu
   }
   const double J = F.determinant();
   if (J <= 0.0) {
-    throw std::runtime_error("[ib::construct_immersed_fsi] Non-positive Jacobian of the "
-        "immersed solid deformation.");
+    svmp::raise<svmp::CoreException>("Non-positive Jacobian of the immersed solid deformation.",
+        svmp::StatusCode::InvalidState);
   }
   const Eigen::MatrixXd FinvT = F.inverse().transpose();
   Eigen::MatrixXd gx(nsd, eNoN);
@@ -2271,6 +2205,7 @@ void subtract_artificial_fluid(const ComMod& com_mod, const ArtificialFluid& flu
 }
 
 
+/// @brief Interpolate the remote part of the fluid increment to the solid nodes.
 void project_remote_fluid_increment_to_solid(ComMod& com_mod, const Array<double>& fluid_increment)
 {
   auto& ib_data = com_mod.ib;
@@ -2287,7 +2222,7 @@ void project_remote_fluid_increment_to_solid(ComMod& com_mod, const Array<double
   }
 }
 
-}
+} // namespace
 
 
 /// @brief Replace immersed solid rows in the reduced linear system with identity rows.
@@ -2326,8 +2261,8 @@ void apply_ifem_reduced_solid_rows(ComMod& com_mod)
     }
 
     if (!found_diagonal) {
-      throw std::runtime_error("[ib::apply_ifem_reduced_solid_rows] Missing diagonal sparse entry for immersed solid row " +
-          std::to_string(row_node) + ".");
+      svmp::raise<svmp::InternalErrorException>("Missing diagonal sparse entry for immersed "
+          "solid row " + std::to_string(row_node) + ".");
     }
   }
 }
@@ -2381,7 +2316,7 @@ void project_fluid_increment_to_solid(ComMod& com_mod)
 
 
 /// @brief Build background-fluid interpolation rows for all immersed solid nodes.
-void build_coupling_rows(ComMod& com_mod, const int fluid_domain, const std::string& caller)
+void build_coupling_rows(ComMod& com_mod, const int fluid_domain)
 {
   auto& ib_data = com_mod.ib;
   ib_data.ifemCoupling.resize(ib_data.tnNo);
@@ -2434,125 +2369,15 @@ void build_coupling_rows(ComMod& com_mod, const int fluid_domain, const std::str
 
   if (missed_nodes != 0) {
     const int ib_node = first_missed_node;
-    const auto& row = ib_data.ifemCoupling[ib_node];
-
-    Vector<double> x(com_mod.nsd);
-    for (int i = 0; i < com_mod.nsd; i++) {
-      x(i) = ib_data.x(i,ib_node) + ib_data.Ubk(i,ib_node);
-    }
-
-    std::vector<double> fluid_min(com_mod.nsd, std::numeric_limits<double>::max());
-    std::vector<double> fluid_max(com_mod.nsd, -std::numeric_limits<double>::max());
-    int fluid_elements = 0;
-    int nearest_mesh = -1;
-    int nearest_elem = -1;
-    double nearest_dist2 = std::numeric_limits<double>::max();
-    std::vector<double> nearest_min(com_mod.nsd, 0.0);
-    std::vector<double> nearest_max(com_mod.nsd, 0.0);
-    int bbox_hits = 0;
-    constexpr double bbox_tol = 1.0e-8;
-
-    for (int iM = 0; iM < com_mod.nMsh; iM++) {
-      const auto& mesh = com_mod.msh[iM];
-
-      for (int e = 0; e < mesh.nEl; e++) {
-        if (mesh.eId.size() == 0 || !utils::btest(mesh.eId(e), fluid_domain)) {
-          continue;
-        }
-
-        fluid_elements++;
-        std::vector<double> elem_min(com_mod.nsd, std::numeric_limits<double>::max());
-        std::vector<double> elem_max(com_mod.nsd, -std::numeric_limits<double>::max());
-
-        for (int a = 0; a < mesh.eNoN; a++) {
-          const int Ac = mesh.IEN(a,e);
-          for (int i = 0; i < com_mod.nsd; i++) {
-            const double xi = com_mod.x(i,Ac);
-            elem_min[i] = std::min(elem_min[i], xi);
-            elem_max[i] = std::max(elem_max[i], xi);
-            fluid_min[i] = std::min(fluid_min[i], xi);
-            fluid_max[i] = std::max(fluid_max[i], xi);
-          }
-        }
-
-        bool inside_bbox = true;
-        double dist2 = 0.0;
-        for (int i = 0; i < com_mod.nsd; i++) {
-          if (x(i) < elem_min[i] - bbox_tol || x(i) > elem_max[i] + bbox_tol) {
-            inside_bbox = false;
-          }
-
-          double di = 0.0;
-          if (x(i) < elem_min[i]) {
-            di = elem_min[i] - x(i);
-          } else if (x(i) > elem_max[i]) {
-            di = x(i) - elem_max[i];
-          }
-          dist2 += di * di;
-        }
-
-        if (inside_bbox) {
-          bbox_hits++;
-        }
-
-        if (dist2 < nearest_dist2) {
-          nearest_dist2 = dist2;
-          nearest_mesh = iM;
-          nearest_elem = e;
-          nearest_min = elem_min;
-          nearest_max = elem_max;
-        }
-      }
-    }
-
     std::ostringstream msg;
-    msg << "[ib::" << caller << "] Could not locate " << missed_nodes
-        << " immersed nodes in the background fluid mesh.\n"
-        << "  First missed IB node: " << ib_node << "\n"
-        << "  Original global node id: " << ib_data.gN(ib_node) << "\n"
-        << "  Current position x = (";
+    msg << "Could not locate " << missed_nodes << " immersed solid nodes in background fluid domain "
+        << fluid_domain << ". The first is node " << local_to_global_node(com_mod, ib_data.gN(ib_node))
+        << " at (";
     for (int i = 0; i < com_mod.nsd; i++) {
-      msg << x(i) << (i + 1 == com_mod.nsd ? "" : ", ");
+      msg << ib_data.x(i,ib_node) + ib_data.Ubk(i,ib_node) << (i + 1 == com_mod.nsd ? ")" : ", ");
     }
-    msg << ")\n  Reference position X = (";
-    for (int i = 0; i < com_mod.nsd; i++) {
-      msg << ib_data.x(i,ib_node) << (i + 1 == com_mod.nsd ? "" : ", ");
-    }
-    msg << ")\n  Displacement U = (";
-    for (int i = 0; i < com_mod.nsd; i++) {
-      msg << ib_data.Ubk(i,ib_node) << (i + 1 == com_mod.nsd ? "" : ", ");
-    }
-    msg << ")\n  Previous fluid mesh/element = (" << row.fluidMesh << ", "
-        << row.fluidElem << ")\n"
-        << "  Fluid domain id = " << fluid_domain << "\n"
-        << "  Fluid domain element count scanned = " << fluid_elements << "\n"
-        << "  Fluid domain bounds min = (";
-    for (int i = 0; i < com_mod.nsd; i++) {
-      msg << fluid_min[i] << (i + 1 == com_mod.nsd ? "" : ", ");
-    }
-    msg << "), max = (";
-    for (int i = 0; i < com_mod.nsd; i++) {
-      msg << fluid_max[i] << (i + 1 == com_mod.nsd ? "" : ", ");
-    }
-    msg << ")\n  Number of fluid element bounding boxes containing x = "
-        << bbox_hits << "\n"
-        << "  Nearest fluid mesh/element by bounding box = (" << nearest_mesh
-        << ", " << nearest_elem << ")\n"
-        << "  Nearest element bbox min = (";
-    for (int i = 0; i < com_mod.nsd; i++) {
-      msg << nearest_min[i] << (i + 1 == com_mod.nsd ? "" : ", ");
-    }
-    msg << "), max = (";
-    for (int i = 0; i < com_mod.nsd; i++) {
-      msg << nearest_max[i] << (i + 1 == com_mod.nsd ? "" : ", ");
-    }
-    msg << ")\n  Squared distance to nearest bbox = " << nearest_dist2 << "\n"
-        << "  Interpretation: bbox_hits > 0 usually means nn::get_nnx rejected"
-        << " the point by natural-coordinate/shape-function tolerance; "
-        << "bbox_hits == 0 means the current point is outside all fluid element"
-        << " bounding boxes.";
-
-    throw std::runtime_error(msg.str());
+    msg << "; the immersed solid must stay inside the fluid mesh.";
+    svmp::raise<svmp::CoreException>(msg.str(), svmp::StatusCode::InvalidState);
   }
 }
 
@@ -2577,14 +2402,10 @@ double interpolate_vms_stabilization_s(const ComMod& com_mod, const Vector<int>&
 
 
 /// @brief Build the immersed-solid mesh view from the configured solid domain.
-void initialize_immersed_meshes(ComMod& com_mod) {
-  int solid_domain = -1;
-  for (const auto& eq : com_mod.eq) {
-    if (eq.immersed_method) {
-      solid_domain = eq.immersed_solid_domain;
-      break;
-    }
-  }
+void initialize_immersed_meshes(ComMod& com_mod)
+{
+  int fluid_domain, solid_domain;
+  immersed_domains(com_mod, fluid_domain, solid_domain);
 
   if (solid_domain < 0) {
     return;
@@ -2641,7 +2462,7 @@ void initialize_immersed_meshes(ComMod& com_mod) {
       ib_data.ifemCoupling.clear();
       return;
     }
-    throw std::runtime_error("[ib::initialize_immersed_meshes] No mesh elements were found for immersed solid domain " +
+    svmp::raise<svmp::ParseException>("No mesh elements were found for Immersed_solid_domain " +
         std::to_string(solid_domain) + ".");
   }
 
@@ -2732,15 +2553,11 @@ void initialize_immersed_meshes(ComMod& com_mod) {
 
 
 /// @brief Update IFEM interpolation rows and report whether the sparse graph changed.
-bool build_ifem_coupling_operator(ComMod& com_mod, const SolutionStates& solutions) {
+bool build_ifem_coupling_operator(ComMod& com_mod, const SolutionStates& solutions)
+{
   auto& ib_data = com_mod.ib;
-  int fluid_domain = -1;
-  for (const auto& eq : com_mod.eq) {
-    if (eq.immersed_method) {
-      fluid_domain = eq.immersed_fluid_domain;
-      break;
-    }
-  }
+  int fluid_domain, solid_domain;
+  immersed_domains(com_mod, fluid_domain, solid_domain);
   const auto& displacement = solutions.intermediate.get_displacement();
 
   std::vector<int> old_fluid_mesh(ib_data.tnNo, -1);
@@ -2762,7 +2579,7 @@ bool build_ifem_coupling_operator(ComMod& com_mod, const SolutionStates& solutio
     }
   }
 
-  build_coupling_rows(com_mod, fluid_domain, "build_ifem_coupling_operator");
+  build_coupling_rows(com_mod, fluid_domain);
 
   int local_graph_changed = previous_coupling_exists ? 0 : 1;
   if (previous_coupling_exists) {
@@ -2790,22 +2607,13 @@ bool build_ifem_coupling_operator(ComMod& com_mod, const SolutionStates& solutio
 void add_ifem_coupling_to_lhs_graph(ComMod& com_mod, int& mnnzeic, Array<int>& uInd)
 {
   auto& ib_data = com_mod.ib;
-  int fluid_domain = -1;
-  int solid_domain = -1;
-  for (const auto& eq : com_mod.eq) {
-    if (eq.immersed_method) {
-      fluid_domain = eq.immersed_fluid_domain;
-      solid_domain = eq.immersed_solid_domain;
-      break;
-    }
-  }
+  int fluid_domain, solid_domain;
+  immersed_domains(com_mod, fluid_domain, solid_domain);
   if (!com_mod.cm.seq() || ib_data.ifemCoupling.size() != static_cast<std::size_t>(ib_data.tnNo)) {
-    build_coupling_rows(com_mod, fluid_domain, "add_ifem_coupling_to_lhs_graph");
+    build_coupling_rows(com_mod, fluid_domain);
   }
 
   MatrixColumns columns(com_mod);
-  std::vector<std::vector<std::vector<int>>> fluid_mesh_neighbors(com_mod.nMsh);
-  std::vector<int> fluid_mesh_neighbors_built(com_mod.nMsh, 0);
   std::vector<std::vector<int>> graph_nodes(ib_data.tnNo);
   std::unordered_map<int, std::vector<int>> remote_graph_nodes;
 
@@ -2817,13 +2625,11 @@ void add_ifem_coupling_to_lhs_graph(ComMod& com_mod, int& mnnzeic, Array<int>& u
       continue;
     }
 
-    graph_nodes[ib_node] = collect_fluid_graph_nodes(com_mod, fluid_domain, row,
-        fluid_mesh_neighbors, fluid_mesh_neighbors_built);
+    graph_nodes[ib_node] = fluid_graph_nodes(row);
   }
 
   for (const auto& row : ib_data.ifemRemoteCoupling) {
-    remote_graph_nodes[row.ibGlobalNode] = collect_fluid_graph_nodes(com_mod, fluid_domain, row,
-        fluid_mesh_neighbors, fluid_mesh_neighbors_built);
+    remote_graph_nodes[row.ibGlobalNode] = fluid_graph_nodes(row);
   }
 
   for (const auto& ib_mesh : ib_data.msh) {
@@ -2877,7 +2683,8 @@ void add_ifem_coupling_to_lhs_graph(ComMod& com_mod, int& mnnzeic, Array<int>& u
 
 
 /// @brief Interpolate background-fluid velocity to immersed solid nodes.
-void project_fluid_velocity_to_solid(ComMod& com_mod, SolutionStates& solutions) {
+void project_fluid_velocity_to_solid(ComMod& com_mod, SolutionStates& solutions)
+{
   const int nsd = com_mod.nsd;
   auto& ib_data = com_mod.ib;
   auto& velocity = solutions.current.get_velocity();
@@ -2920,19 +2727,10 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
 
   using namespace consts;
 
-  int fluid_domain = -1;
-  int solid_domain = -1;
-  for (const auto& eq : com_mod.eq) {
-    if (eq.immersed_method) {
-      fluid_domain = eq.immersed_fluid_domain;
-      solid_domain = eq.immersed_solid_domain;
-      break;
-    }
-  }
-
-  if (fluid_domain < 0 || solid_domain < 0) {
-    throw std::runtime_error("[ib::construct_immersed_fsi] Immersed fluid/solid domains are not initialized.");
-  }
+  int fluid_domain, solid_domain;
+  immersed_domains(com_mod, fluid_domain, solid_domain);
+  svmp::throw_if<svmp::InternalErrorException>(fluid_domain < 0 || solid_domain < 0,
+      "The immersed fluid and solid domains are not set.");
 
   const int nsd = com_mod.nsd;
   const int tDof = com_mod.tDof;
@@ -2955,14 +2753,6 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
   }
   update_vms_stabilization_field(com_mod, solid_domain);
 
-  int current_mesh = -1;
-  for (int iM = 0; iM < com_mod.nMsh; iM++) {
-    const auto& mesh = com_mod.msh[iM];
-    if (&mesh == &lM || (mesh.dname == lM.dname && mesh.nEl == lM.nEl && mesh.nNo == lM.nNo)) {
-      current_mesh = iM;
-    }
-  }
-
   if (mesh_has_domain(lM, fluid_domain)) {
     fluid::construct_fluid(com_mod, lM, solutions);
   }
@@ -2970,7 +2760,7 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
   // Fluid assembly is done for each fluid mesh, but the immersed solid force
   // projection is global and every rank must enter its collectives at the same
   // mesh index.
-  if (current_mesh != 0) {
+  if (&lM != &com_mod.msh[0]) {
     return;
   }
 
@@ -3092,8 +2882,8 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
           auto Nx_g = ib_mesh.Nx.slice(g);
           nn::gnn(eNoN, nsd, nsd, Nx_g, xl, Nx, Jac, ksix);
           if (utils::is_zero(Jac)) {
-            throw std::runtime_error("[ib::construct_immersed_fsi] Jacobian for immersed solid element " +
-                std::to_string(e) + " is < 0.");
+            svmp::raise<svmp::CoreException>("Zero Jacobian for immersed solid element " +
+                std::to_string(e) + ".", svmp::StatusCode::InvalidState);
           }
         }
 
@@ -3214,4 +3004,4 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
   }
 }
 
-}
+};

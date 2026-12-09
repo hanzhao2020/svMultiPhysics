@@ -225,6 +225,7 @@ void construct_dsolid(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const
   #endif
 
   // STRUCT: dof = nsd
+
   Vector<int> ptr(eNoN);
   Vector<double> pSl(nsymd), N(eNoN);
   ActiveStress::Evaluator active_stress_evaluator;
@@ -515,7 +516,7 @@ void struct_2d(ComMod &com_mod, CepMod &cep_mod, const int eNoN,
     // Geometric stiffness: S*grad(N_b)
     const Eigen::Vector2d SNx = S * Nxm.col(b);
 
-    for (int a = 0; a < eNoN; a++) {
+    for (int a = 0; a < eNoN; a++) { 
 
       // Geometric stiffness
       NxSNx = Nxm.col(a).dot(SNx);

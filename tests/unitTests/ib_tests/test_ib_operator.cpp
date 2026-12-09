@@ -162,7 +162,7 @@ protected:
     }
 
     // Assemble the coupling/interpolation operator (localization + rows).
-    ASSERT_NO_THROW(ib::build_coupling_rows(com_mod, FLUID_DOMAIN, "unit_test"));
+    ASSERT_NO_THROW(ib::build_coupling_rows(com_mod, FLUID_DOMAIN));
     ASSERT_EQ(static_cast<int>(com_mod.ib.ifemCoupling.size()), N_SOLID);
   }
 
@@ -191,7 +191,7 @@ TEST_F(IBOperator, CrossingCellFaceRejectsCachedExtrapolation)
   // Move the first HEX8 coupling point just across x=1, inside the generic
   // inverse-map margin of its previous cell but outside that physical cell.
   com_mod.ib.Ubk(0,0) = 0.500001;
-  ib::build_coupling_rows(com_mod, FLUID_DOMAIN, "hex_crossing_test");
+  ib::build_coupling_rows(com_mod, FLUID_DOMAIN);
   const auto& row = com_mod.ib.ifemCoupling[0];
   EXPECT_EQ(row.fluidElem,1);
   for (int a = 0; a < row.N.size(); a++) EXPECT_GE(row.N(a),-1e-12);

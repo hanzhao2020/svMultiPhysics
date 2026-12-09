@@ -504,3 +504,4 @@ void global_eq_assem(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const 
 }
 
 };
+

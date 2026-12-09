@@ -10,6 +10,7 @@
 #include "eq_assem.h"
 #include "fs.h"
 #include "fsils_api.hpp"
+#include "ib.h"
 #include "ls.h"
 #include "lhsa.h"
 #include "lhs.h"
@@ -21,7 +22,6 @@
 #include "set_bc.h"
 #include "solid/ustruct.h"
 #include "utils.h"
-#include "ib.h"
 
 #include <algorithm>
 #include <cmath>

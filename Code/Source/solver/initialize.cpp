@@ -587,7 +587,6 @@ void initialize(Simulation* simulation, Vector<double>& timeP)
 
   if (com_mod.ibFlag) {
     ib::initialize_immersed_meshes(com_mod);
-    std::cout << "rank:" << cm.idcm() << " Initializing immersed meshes" << std::endl;
   }
 
   int ierr = 0;

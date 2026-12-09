@@ -111,13 +111,11 @@ bool output_field_for_immersed_part(const std::string& name, const ImmersedOutpu
   return std::find(solid_fields.begin(), solid_fields.end(), name) != solid_fields.end();
 }
 
-void write_single_mesh_vtu(const ComMod& com_mod, const mshType& mesh, const dataType& data,
+void write_single_mesh_vtu(const ComMod& com_mod, const dataType& data,
     const std::vector<std::string>& outNames, const std::vector<int>& outS, const int nOut,
     const std::string& file_name, const ImmersedOutputPart part, const int output_domain,
     const std::vector<std::string>& element_names, const bool lAve)
 {
-  (void)mesh;
-
   if (data.nNo == 0 || data.nEl == 0) {
     return;
   }
@@ -223,20 +221,20 @@ void write_immersed_domain_vtus(const ComMod& com_mod, const std::vector<mshType
     if (fluid_meshes(iM) != 0) {
       const auto mesh_suffix = n_fluid_meshes > 1 ? "_" + meshes[iM].dname : "";
       const auto file_name = com_mod.saveName + "_fluid" + mesh_suffix + "_" + time_label + ".vtu";
-      write_single_mesh_vtu(com_mod, meshes[iM], data[iM], outNames, outS, nOut,
+      write_single_mesh_vtu(com_mod, data[iM], outNames, outS, nOut,
           file_name, ImmersedOutputPart::fluid, fluid_domain, element_names, lAve);
     }
 
     if (solid_meshes(iM) != 0) {
       const auto mesh_suffix = n_solid_meshes > 1 ? "_" + meshes[iM].dname : "";
       const auto file_name = com_mod.saveName + "_solid" + mesh_suffix + "_" + time_label + ".vtu";
-      write_single_mesh_vtu(com_mod, meshes[iM], data[iM], outNames, outS, nOut,
+      write_single_mesh_vtu(com_mod, data[iM], outNames, outS, nOut,
           file_name, ImmersedOutputPart::solid, solid_domain, element_names, lAve);
     }
   }
 }
 
-}
+} // namespace
 
 void do_test()
 {
@@ -1932,7 +1930,6 @@ void write_vtus(Simulation* simulation, const SolutionStates& solutions, const b
   }
   vtk_writer->write();
   delete vtk_writer;
-
 }
 
 };

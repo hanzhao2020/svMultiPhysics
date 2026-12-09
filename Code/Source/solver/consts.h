@@ -290,8 +290,8 @@ enum class EquationType
   phys_CEP = 210,
   phys_ustruct = 211,  // Nonlinear elastodynamics using mixed VMS-stabilized formulation 
   phys_stokes = 212,
-  phys_immersed_FSI = 213,
-  phys_darcy = 214
+  phys_darcy = 213,
+  phys_immersed_FSI = 214
 };
 
 constexpr auto Equation_darcy = EquationType::phys_darcy;

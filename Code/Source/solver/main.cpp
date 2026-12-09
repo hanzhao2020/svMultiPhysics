@@ -30,7 +30,6 @@
 #include "vtk_xml.h"
 #include "ris.h"
 #include "uris.h"
-#include "ib.h"
 
 #include <stdlib.h>
 #include <iomanip>
@@ -628,9 +627,8 @@ int main(int argc, char *argv[])
     #ifdef debug_main
     dmsg << "Read files " << " ... ";
     #endif
-
     read_files(simulation, file_name);
-
+    
     // Distribute data to processors.
     #ifdef debug_main
     dmsg << "Distribute data to processors " << " ... ";
@@ -694,22 +692,25 @@ int main(int argc, char *argv[])
   return 0;
 
   } catch (const svmp::ExceptionBase& exception) {
-    std::cerr << "[svMultiPhysics] ERROR rank " << mpi_rank
-              << ": unhandled exception." << std::endl;
-    std::cerr << exception.what() << std::endl;
+    if (mpi_rank == 0) {
+      std::cerr << "[svMultiPhysics] ERROR: The svMultiPhysics program has failed due to unhandled exception." << std::endl;
+      std::cerr << exception.what() << std::endl;
+    }
     svmp::ExceptionRuntime::abort_mpi_if_needed(EXIT_FAILURE);
     svmp::ExceptionRuntime::finalize_mpi_if_needed();
     return EXIT_FAILURE;
   } catch (const std::exception& exception) {
-    std::cerr << "[svMultiPhysics] ERROR rank " << mpi_rank
-              << ": unhandled exception." << std::endl;
-    std::cerr << exception.what() << std::endl;
+    if (mpi_rank == 0) {
+      std::cerr << "[svMultiPhysics] ERROR: The svMultiPhysics program has failed due to unhandled exception." << std::endl;
+      std::cerr << exception.what() << std::endl;
+    }
     svmp::ExceptionRuntime::abort_mpi_if_needed(EXIT_FAILURE);
     svmp::ExceptionRuntime::finalize_mpi_if_needed();
     return EXIT_FAILURE;
   } catch (...) {
-    std::cerr << "[svMultiPhysics] ERROR rank " << mpi_rank
-              << ": unknown unhandled exception." << std::endl;
+    if (mpi_rank == 0) {
+      std::cerr << "[svMultiPhysics] ERROR: The svMultiPhysics program has failed due to an unknown unhandled exception." << std::endl;
+    }
     svmp::ExceptionRuntime::abort_mpi_if_needed(EXIT_FAILURE);
     svmp::ExceptionRuntime::finalize_mpi_if_needed();
     return EXIT_FAILURE;

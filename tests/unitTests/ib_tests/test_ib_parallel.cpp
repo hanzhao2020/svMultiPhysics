@@ -71,12 +71,12 @@ TEST(IBPointLocation, MovingAcrossFaceDoesNotRetainExtrapolatingTrace)
     for (int a = 0; a < 4; a++) mesh.IEN(a,e) = cells[e][a];
   com.msh.push_back(mesh);
   set_solid_node(com,6,0.5,0.5);
-  ib::build_coupling_rows(com,0,"crossing_test");
+  ib::build_coupling_rows(com, 0);
   EXPECT_EQ(com.ib.ifemCoupling[0].fluidElem,0);
   // This lies inside get_nnx's general acceptance margin of the left cell,
   // but IFEM must select the right cell rather than extrapolate from the left.
   com.ib.Ubk(0,0) = 0.500001;
-  ib::build_coupling_rows(com,0,"crossing_test");
+  ib::build_coupling_rows(com, 0);
   const auto& row = com.ib.ifemCoupling[0];
   EXPECT_EQ(row.fluidElem,1);
   EXPECT_EQ(row.ibNode,0);
@@ -173,7 +173,7 @@ TEST(IBParallel, OnlySelectedPointLocationResponseIsRetained)
   } else {
     com.ib.tnNo = 0;
   }
-  ib::build_coupling_rows(com,0,"multiple_response_test");
+  ib::build_coupling_rows(com, 0);
   int local = static_cast<int>(com.ib.ifemRemoteCoupling.size());
   int global = 0;
   MPI_Allreduce(&local,&global,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
