@@ -1407,6 +1407,9 @@ class ifemCouplingType
     /// @brief Rank that owns fluidElemGlobal.
     int fluidElemOwnerRank = -1;
 
+    /// @brief For a remote row, the rank of the immersed-node copy that asked for it.
+    int solidRank = -1;
+
     /// @brief Background fluid local solver node IDs used by current assembly.
     Vector<int> fluidNodes;
 

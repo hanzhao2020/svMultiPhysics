@@ -109,6 +109,7 @@ TEST(IBParallel, RemoteVelocityAndIncrementUseSelectedTrace)
     row.N(0) = row.N(1) = 0.5;
     com.ib.ifemCoupling.push_back(row);
     if (rank == 0) {
+      row.solidRank = 1; // the copy on rank 1 asked for these traces
       com.ib.ifemRemoteCoupling.push_back(row);
       row.fluidElemGlobal = 43;
       row.N(0) = 1.0;

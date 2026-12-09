@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
@@ -621,6 +622,103 @@ void allgatherv_double(const ComMod& com_mod, const std::vector<double>& local,
 }
 
 
+/// @brief Send one buffer to each rank and receive one buffer from each rank.
+///
+/// send[r] goes to rank r; the result's entry r is what rank r sent here.
+template <typename T>
+std::vector<std::vector<T>> exchange_with_ranks(const ComMod& com_mod,
+    const std::vector<std::vector<T>>& send, MPI_Datatype type)
+{
+  const int nTasks = com_mod.cm.np();
+  std::vector<int> send_counts(nTasks), recv_counts(nTasks);
+  std::vector<int> send_displs(nTasks, 0), recv_displs(nTasks, 0);
+  std::vector<T> send_buffer;
+  for (int r = 0; r < nTasks; r++) {
+    send_counts[r] = static_cast<int>(send[r].size());
+    send_displs[r] = static_cast<int>(send_buffer.size());
+    send_buffer.insert(send_buffer.end(), send[r].begin(), send[r].end());
+  }
+
+  MPI_Alltoall(send_counts.data(), 1, cm_mod::mpint, recv_counts.data(), 1, cm_mod::mpint,
+      com_mod.cm.com());
+
+  int total = 0;
+  for (int r = 0; r < nTasks; r++) {
+    recv_displs[r] = total;
+    total += recv_counts[r];
+  }
+  std::vector<T> recv_buffer(total);
+  MPI_Alltoallv(send_buffer.data(), send_counts.data(), send_displs.data(), type,
+      recv_buffer.data(), recv_counts.data(), recv_displs.data(), type, com_mod.cm.com());
+
+  std::vector<std::vector<T>> received(nTasks);
+  for (int r = 0; r < nTasks; r++) {
+    received[r].assign(recv_buffer.begin() + recv_displs[r],
+        recv_buffer.begin() + recv_displs[r] + recv_counts[r]);
+  }
+  return received;
+}
+
+
+/// @brief Number of ints in the IFEM element record that starts at meta[pos].
+///
+/// A record is (fluid owner, eNoN) followed, for each element node, by
+/// (global immersed node, selected fluid rank, support size, support nodes).
+/// n_shape_values is set to the total support size.
+int ifem_record_length(const std::vector<int>& meta, const int pos, int& n_shape_values)
+{
+  const int eNoN = meta[pos + 1];
+  int length = 2;
+  n_shape_values = 0;
+  for (int a = 0; a < eNoN; a++) {
+    const int n_support = meta[pos + length + 2];
+    length += 3 + n_support;
+    n_shape_values += n_support;
+  }
+  return length;
+}
+
+
+/// @brief Send IFEM element records to their fluid owner ranks.
+///
+/// Each record in meta starts with its fluid owner rank; values_per_record
+/// gives the number of doubles that go with it (0 for none). The records a
+/// rank receives are returned in sending-rank order, the order an all-gather
+/// would give after dropping records for other ranks.
+void send_ifem_records_to_owners(const ComMod& com_mod, const std::vector<int>& meta,
+    const std::vector<double>& values,
+    const std::function<int(int eNoN, int n_shape_values)>& values_per_record,
+    std::vector<int>& received_meta, std::vector<double>& received_values)
+{
+  const int nTasks = com_mod.cm.np();
+  std::vector<std::vector<int>> send_meta(nTasks);
+  std::vector<std::vector<double>> send_values(nTasks);
+  int pos = 0;
+  int value_pos = 0;
+  while (pos < static_cast<int>(meta.size())) {
+    int n_shape_values = 0;
+    const int length = ifem_record_length(meta, pos, n_shape_values);
+    const int n_values = values_per_record(meta[pos + 1], n_shape_values);
+    const int owner = meta[pos];
+    send_meta[owner].insert(send_meta[owner].end(), meta.begin() + pos, meta.begin() + pos + length);
+    send_values[owner].insert(send_values[owner].end(), values.begin() + value_pos,
+        values.begin() + value_pos + n_values);
+    pos += length;
+    value_pos += n_values;
+  }
+
+  const auto by_source_meta = exchange_with_ranks(com_mod, send_meta, cm_mod::mpint);
+  const auto by_source_values = exchange_with_ranks(com_mod, send_values, cm_mod::mpreal);
+  received_meta.clear();
+  received_values.clear();
+  for (int r = 0; r < nTasks; r++) {
+    received_meta.insert(received_meta.end(), by_source_meta[r].begin(), by_source_meta[r].end());
+    received_values.insert(received_values.end(), by_source_values[r].begin(),
+        by_source_values[r].end());
+  }
+}
+
+
 /// @brief Corner-node facets of a solid element, as local node indices in element order.
 const std::vector<std::vector<int>>& element_surface_facets(const consts::ElementType type)
 {
@@ -1105,160 +1203,166 @@ void update_vms_stabilization_field(ComMod& com_mod, const int solid_domain)
 }
 
 
+/// @brief Locate the immersed nodes that are not in this rank's fluid elements on other ranks.
+///
+/// Each node is sent only to the ranks whose fluid elements' bounding box holds
+/// it, and each answer goes back only to the rank that asked. The asking rank
+/// takes the answer from the lowest rank that found the node and tells that rank,
+/// which keeps the trace as a remote row.
 void resolve_missed_coupling_rows_parallel(ComMod& com_mod, const int fluid_domain)
 {
   auto& ib_data = com_mod.ib;
   const int rank = com_mod.cm.idcm();
+  const int nTasks = com_mod.cm.np();
   const int nsd = com_mod.nsd;
   ib_data.ifemRemoteCoupling.clear();
 
-  std::vector<int> local_query_meta;
-  std::vector<double> local_query_x;
+  // Bounding box of each rank's fluid elements (empty boxes have lo > hi).
+  const auto& grid = ib_data.fluidGrid;
+  const bool has_elements = grid.built && grid.fluidDomain == fluid_domain && !grid.elems.empty();
+  std::vector<double> local_box(2*nsd);
+  for (int i = 0; i < nsd; i++) {
+    local_box[i] = has_elements ? grid.lo[i] : std::numeric_limits<double>::max();
+    local_box[nsd + i] = has_elements ? grid.lo[i] + grid.cell * grid.dims[i] :
+        std::numeric_limits<double>::lowest();
+  }
+  std::vector<double> boxes(2*nsd*nTasks);
+  MPI_Allgather(local_box.data(), 2*nsd, cm_mod::mpreal, boxes.data(), 2*nsd, cm_mod::mpreal,
+      com_mod.cm.com());
 
+  // Queries: (immersed node, global immersed node) and the node's position.
+  std::vector<std::vector<int>> query_meta(nTasks);
+  std::vector<std::vector<double>> query_x(nTasks);
   for (int a = 0; a < ib_data.tnNo; a++) {
     const auto& row = ib_data.ifemCoupling[a];
     if (row.fluidElemOwnerRank >= 0) {
       continue;
     }
 
-    local_query_meta.push_back(rank);
-    local_query_meta.push_back(a);
-    local_query_meta.push_back(row.ibGlobalNode);
-
+    std::vector<double> x(nsd);
     for (int i = 0; i < nsd; i++) {
-      local_query_x.push_back(ib_data.x(i,a) + ib_data.Ubk(i,a));
+      x[i] = ib_data.x(i,a) + ib_data.Ubk(i,a);
+    }
+    for (int r = 0; r < nTasks; r++) {
+      if (r == rank) {
+        continue;
+      }
+      bool inside = true;
+      for (int i = 0; i < nsd; i++) {
+        inside = inside && x[i] >= boxes[2*nsd*r + i] && x[i] <= boxes[2*nsd*r + nsd + i];
+      }
+      if (!inside) {
+        continue;
+      }
+      query_meta[r].push_back(a);
+      query_meta[r].push_back(row.ibGlobalNode);
+      query_x[r].insert(query_x[r].end(), x.begin(), x.end());
     }
   }
 
-  std::vector<int> query_meta;
-  std::vector<double> query_x;
-  allgatherv_int(com_mod, local_query_meta, query_meta);
-  allgatherv_double(com_mod, local_query_x, query_x);
+  const auto received_meta = exchange_with_ranks(com_mod, query_meta, cm_mod::mpint);
+  const auto received_x = exchange_with_ranks(com_mod, query_x, cm_mod::mpreal);
 
-  std::vector<int> local_result_meta;
-  std::vector<double> local_result_N;
-  const int n_queries = static_cast<int>(query_meta.size()) / 3;
-
-  for (int q = 0; q < n_queries; q++) {
-    const int owner_rank = query_meta[3*q];
-    const int owner_ib_node = query_meta[3*q + 1];
-    const int owner_ib_global_node = query_meta[3*q + 2];
-
-    Vector<double> x(nsd);
-    for (int i = 0; i < nsd; i++) {
-      x(i) = query_x[nsd*q + i];
-    }
-
-    ifemCouplingType trace;
-    if (!locate_background_fluid_trace(com_mod, x, fluid_domain, trace)) {
-      continue;
-    }
-
-    const int n_nodes = trace.fluidGlobalNodes.size();
-    local_result_meta.push_back(owner_rank);
-    local_result_meta.push_back(owner_ib_node);
-    local_result_meta.push_back(owner_ib_global_node);
-    local_result_meta.push_back(trace.fluidMesh);
-    local_result_meta.push_back(trace.fluidElem);
-    local_result_meta.push_back(trace.fluidElemGlobal);
-    local_result_meta.push_back(trace.fluidElemOwnerRank);
-    local_result_meta.push_back(n_nodes);
-
-    for (int a = 0; a < n_nodes; a++) {
-      local_result_meta.push_back(trace.fluidLocalNodes(a));
-    }
-    for (int a = 0; a < n_nodes; a++) {
-      local_result_meta.push_back(trace.fluidGlobalNodes(a));
-      local_result_N.push_back(trace.N(a));
-    }
-  }
-
-  std::vector<int> result_meta;
-  std::vector<double> result_N;
-  allgatherv_int(com_mod, local_result_meta, result_meta);
-  allgatherv_double(com_mod, local_result_N, result_N);
-
-  int meta_pos = 0;
-  int n_pos = 0;
-  std::set<std::pair<int,int>> selected_queries;
-  while (meta_pos < result_meta.size()) {
-    const int owner_rank = result_meta[meta_pos++];
-    const int owner_ib_node = result_meta[meta_pos++];
-    const int owner_ib_global_node = result_meta[meta_pos++];
-    const int fluid_mesh = result_meta[meta_pos++];
-    const int fluid_elem = result_meta[meta_pos++];
-    const int fluid_elem_global = result_meta[meta_pos++];
-    const int fluid_elem_owner = result_meta[meta_pos++];
-    const int n_nodes = result_meta[meta_pos++];
-
-    std::vector<int> fluid_local_nodes(n_nodes);
-    std::vector<int> fluid_global_nodes(n_nodes);
-    for (int a = 0; a < n_nodes; a++) {
-      fluid_local_nodes[a] = result_meta[meta_pos++];
-    }
-    for (int a = 0; a < n_nodes; a++) {
-      fluid_global_nodes[a] = result_meta[meta_pos++];
-    }
-
-    // All ranks parse the same responses in the same order. Retain only
-    // the response that the querying solid rank will actually select.
-    if (!selected_queries.emplace(owner_rank, owner_ib_node).second) {
-      n_pos += n_nodes;
-      continue;
-    }
-
-    if (fluid_elem_owner == rank && owner_rank != rank) {
-      ifemCouplingType remote_row;
-      remote_row.ibNode = owner_ib_node;
-      remote_row.ibGlobalNode = owner_ib_global_node;
-      remote_row.fluidMesh = fluid_mesh;
-      remote_row.fluidElem = fluid_elem;
-      remote_row.fluidElemGlobal = fluid_elem_global;
-      remote_row.fluidElemOwnerRank = fluid_elem_owner;
-      remote_row.fluidNodes.resize(n_nodes);
-      remote_row.fluidLocalNodes.resize(n_nodes);
-      remote_row.fluidGlobalNodes.resize(n_nodes);
-      remote_row.N.resize(n_nodes);
-
-      for (int a = 0; a < n_nodes; a++) {
-        remote_row.fluidNodes(a) = fluid_local_nodes[a];
-        remote_row.fluidLocalNodes(a) = fluid_local_nodes[a];
-        remote_row.fluidGlobalNodes(a) = fluid_global_nodes[a];
-        remote_row.N(a) = result_N[n_pos + a];
+  // Answers, and the traces found here until the asking rank picks one.
+  std::map<std::pair<int,int>, ifemCouplingType> found;
+  std::vector<std::vector<int>> answer_meta(nTasks);
+  std::vector<std::vector<double>> answer_N(nTasks);
+  for (int src = 0; src < nTasks; src++) {
+    const int n_queries = static_cast<int>(received_meta[src].size()) / 2;
+    for (int q = 0; q < n_queries; q++) {
+      const int ib_node = received_meta[src][2*q];
+      const int ib_global_node = received_meta[src][2*q + 1];
+      Vector<double> x(nsd);
+      for (int i = 0; i < nsd; i++) {
+        x(i) = received_x[src][nsd*q + i];
       }
 
-      ib_data.ifemRemoteCoupling.push_back(std::move(remote_row));
-    }
+      ifemCouplingType trace;
+      if (!locate_background_fluid_trace(com_mod, x, fluid_domain, trace)) {
+        continue;
+      }
 
-    if (owner_rank != rank || owner_ib_node < 0 || owner_ib_node >= ib_data.tnNo) {
+      const int n_nodes = trace.fluidGlobalNodes.size();
+      auto& meta = answer_meta[src];
+      meta.push_back(ib_node);
+      meta.push_back(trace.fluidMesh);
+      meta.push_back(trace.fluidElem);
+      meta.push_back(trace.fluidElemGlobal);
+      meta.push_back(trace.fluidElemOwnerRank);
+      meta.push_back(n_nodes);
+      for (int a = 0; a < n_nodes; a++) {
+        meta.push_back(trace.fluidLocalNodes(a));
+      }
+      for (int a = 0; a < n_nodes; a++) {
+        meta.push_back(trace.fluidGlobalNodes(a));
+        answer_N[src].push_back(trace.N(a));
+      }
+
+      trace.ibNode = ib_node;
+      trace.ibGlobalNode = ib_global_node;
+      found[{src, ib_node}] = std::move(trace);
+    }
+  }
+
+  const auto answers_meta = exchange_with_ranks(com_mod, answer_meta, cm_mod::mpint);
+  const auto answers_N = exchange_with_ranks(com_mod, answer_N, cm_mod::mpreal);
+
+  // Take the answer from the lowest rank that found each node.
+  std::vector<std::vector<int>> selected(nTasks);
+  for (int src = 0; src < nTasks; src++) {
+    const auto& meta = answers_meta[src];
+    int meta_pos = 0;
+    int n_pos = 0;
+    while (meta_pos < static_cast<int>(meta.size())) {
+      const int ib_node = meta[meta_pos++];
+      const int fluid_mesh = meta[meta_pos++];
+      const int fluid_elem = meta[meta_pos++];
+      const int fluid_elem_global = meta[meta_pos++];
+      const int fluid_elem_owner = meta[meta_pos++];
+      const int n_nodes = meta[meta_pos++];
+      const int local_pos = meta_pos;
+      const int global_pos = meta_pos + n_nodes;
+      meta_pos += 2*n_nodes;
+
+      auto& row = ib_data.ifemCoupling[ib_node];
+      if (row.fluidElemOwnerRank >= 0) {
+        n_pos += n_nodes;
+        continue;
+      }
+
+      row.fluidMesh = fluid_mesh;
+      row.fluidElem = fluid_elem;
+      row.fluidElemGlobal = fluid_elem_global;
+      row.fluidElemOwnerRank = fluid_elem_owner;
+      row.fluidNodes.resize(n_nodes);
+      row.fluidLocalNodes.resize(n_nodes);
+      row.fluidGlobalNodes.resize(n_nodes);
+      row.N.resize(n_nodes);
+      for (int a = 0; a < n_nodes; a++) {
+        row.fluidNodes(a) = meta[local_pos + a];
+        row.fluidLocalNodes(a) = meta[local_pos + a];
+        row.fluidGlobalNodes(a) = meta[global_pos + a];
+        row.N(a) = answers_N[src][n_pos + a];
+      }
       n_pos += n_nodes;
-      continue;
+      selected[src].push_back(ib_node);
     }
+  }
 
-    auto& row = ib_data.ifemCoupling[owner_ib_node];
-    if (row.fluidElemOwnerRank >= 0) {
-      n_pos += n_nodes;
-      continue;
+  // Keep the traces the asking ranks picked.
+  const auto picked = exchange_with_ranks(com_mod, selected, cm_mod::mpint);
+  for (int src = 0; src < nTasks; src++) {
+    for (const int ib_node : picked[src]) {
+      const auto it = found.find({src, ib_node});
+      if (it == found.end()) {
+        throw std::runtime_error("[ib] Rank " + std::to_string(src) +
+            " picked an IFEM trace that rank " + std::to_string(rank) + " did not send.");
+      }
+      if (it->second.fluidElemOwnerRank == rank) {
+        it->second.solidRank = src;
+        ib_data.ifemRemoteCoupling.push_back(std::move(it->second));
+      }
     }
-
-    row.ibGlobalNode = owner_ib_global_node;
-    row.fluidMesh = fluid_mesh;
-    row.fluidElem = fluid_elem;
-    row.fluidElemGlobal = fluid_elem_global;
-    row.fluidElemOwnerRank = fluid_elem_owner;
-    row.fluidNodes.resize(n_nodes);
-    row.fluidLocalNodes.resize(n_nodes);
-    row.fluidGlobalNodes.resize(n_nodes);
-    row.N.resize(n_nodes);
-
-    for (int a = 0; a < n_nodes; a++) {
-      row.fluidNodes(a) = fluid_local_nodes[a];
-      row.fluidLocalNodes(a) = fluid_local_nodes[a];
-      row.fluidGlobalNodes(a) = fluid_global_nodes[a];
-      row.N(a) = result_N[n_pos + a];
-    }
-
-    n_pos += n_nodes;
   }
 }
 
@@ -1434,9 +1538,11 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
     }
   }
 
+  // Each record goes only to the fluid rank that owns it.
   std::vector<int> records;
-  // Every owned fluid row needs the exact support of solid elements on all ranks.
-  allgatherv_int(com_mod, local_records, records);
+  std::vector<double> no_values;
+  send_ifem_records_to_owners(com_mod, local_records, {},
+      [](int, int) { return 0; }, records, no_values);
 
   int pos = 0;
   while (pos < records.size()) {
@@ -1549,9 +1655,16 @@ void project_remote_fluid_field_to_solid(ComMod& com_mod, const Array<double>& f
 {
   auto& ib_data = com_mod.ib;
   const int nsd = com_mod.nsd;
-  std::vector<int> local_meta;
-  std::vector<double> local_values;
+  // Send each remote row's value only to the rank that asked for that row.
+  const int nTasks = com_mod.cm.np();
+  std::vector<std::vector<int>> send_meta(nTasks);
+  std::vector<std::vector<double>> send_values(nTasks);
   for (const auto& row : ib_data.ifemRemoteCoupling) {
+    if (row.solidRank < 0 || row.solidRank >= nTasks) {
+      throw std::runtime_error("[ib] Remote IFEM trace for immersed node " +
+          std::to_string(row.ibGlobalNode) + " has no requesting rank.");
+    }
+    auto& local_meta = send_meta[row.solidRank];
     local_meta.push_back(row.ibGlobalNode);
     local_meta.push_back(row.fluidMesh);
     local_meta.push_back(row.fluidElemOwnerRank);
@@ -1561,13 +1674,17 @@ void project_remote_fluid_field_to_solid(ComMod& com_mod, const Array<double>& f
       for (int a = 0; a < row.fluidNodes.size(); a++) {
         value += row.N(a) * field(i,row.fluidNodes(a));
       }
-      local_values.push_back(value);
+      send_values[row.solidRank].push_back(value);
     }
   }
   std::vector<int> meta;
   std::vector<double> values;
-  allgatherv_int(com_mod, local_meta, meta);
-  allgatherv_double(com_mod, local_values, values);
+  const auto by_source_meta = exchange_with_ranks(com_mod, send_meta, cm_mod::mpint);
+  const auto by_source_values = exchange_with_ranks(com_mod, send_values, cm_mod::mpreal);
+  for (int r = 0; r < nTasks; r++) {
+    meta.insert(meta.end(), by_source_meta[r].begin(), by_source_meta[r].end());
+    values.insert(values.end(), by_source_values[r].begin(), by_source_values[r].end());
+  }
   std::unordered_map<int, int> local_ib_nodes;
   for (int a = 0; a < ib_data.tnNo; a++) {
     local_ib_nodes[ib_data.ifemCoupling[a].ibGlobalNode] = a;
@@ -1715,10 +1832,13 @@ void add_remote_ifem_spread_to_fluid(ComMod& com_mod, MatrixColumns& columns,
     remote_rows[row.ibGlobalNode] = &row;
   }
 
+  // Each element's residual and tangent go only to the fluid rank that owns them.
   std::vector<int> meta;
   std::vector<double> values;
-  allgatherv_int(com_mod, local_meta, meta);
-  allgatherv_double(com_mod, local_values, values);
+  send_ifem_records_to_owners(com_mod, local_meta, local_values,
+      [nsd](int eNoN, int n_shape_values) {
+        return n_shape_values + nsd*eNoN + nsd*nsd*eNoN*eNoN;
+      }, meta, values);
 
   int meta_pos = 0;
   int value_pos = 0;
