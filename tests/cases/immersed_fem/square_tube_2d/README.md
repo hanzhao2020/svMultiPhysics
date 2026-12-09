@@ -18,3 +18,13 @@ The model parameters are specified in the `Immersed_method` sub-section
     <VMS_stabilization_width> 1.0 </VMS_stabilization_width>
   </Immersed_method>
 ```
+
+## Linear solver
+
+The reduced immersed system has the velocity-pressure block structure of a
+fluid-only problem, so the segregated `NS` linear solver (block
+preconditioning of the momentum and Schur-complement blocks) applies to it.
+`solver_ns.xml` is this case with `<LS type="NS">`. It gives the GMRES solution
+to the solver tolerance and runs about 10 times faster than GMRES with the
+diagonal preconditioner (`solver.xml`). `solver_fixed_left.xml` also fixes the
+block's left face, which is inside the flow.

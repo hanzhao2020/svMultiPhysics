@@ -40,11 +40,10 @@ void fsils_solve(FSILS_lhsType& lhs, FSILS_lsType& ls, const int dof, Array<doub
     throw std::runtime_error("FSILS: RCS preconditioning does not support "
         "column-only ghosts. Use the fsils diagonal preconditioner.");
   }
-  if (lhs.hasRemoteColumns &&
-      ls.LS_type == LinearSolverType::LS_TYPE_NS) {
-    throw std::runtime_error("FSILS: The segregated NS solver does not support "
-        "column-only ghosts. Use GMRES, CG, or BiCGStab.");
-  }
+  // The segregated NS solver works with column-only ghosts: its products
+  // import the remote columns, and the immersed coupling that creates them
+  // adds only velocity-velocity entries, so the pressure blocks (and Gt,
+  // built from transposed entries) have nothing in those columns.
   #ifdef debug_fsils_solve
   dmsg << "nNo: " << nNo;
   dmsg << "nnz: " << nnz;

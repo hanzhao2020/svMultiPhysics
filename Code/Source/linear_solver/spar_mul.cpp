@@ -271,10 +271,15 @@ void fsils_spar_mul_sv_ss(FSILS_lhsType& lhs, const Array<int>& rowPtr, const Ve
   std::unique_ptr<double[]> work(new double[(dof+1)*nNo]);
   Array<double> KLU(dof+1, nNo, work.get());
 
+  // Columns past nNo are other processes' nodes (immersed FSI coupling).
+  Vector<double> remote;
+  fsi_linear_solver::fsils_import_remote(lhs, U, remote);
+
   for (int i = 0; i < nNo; i++) {
     double s[consts::maxNSD+1] = {};
     for (int j = rowPtr(0,i); j <= rowPtr(1,i); j++) {
-      double u = U(colPtr(j));
+      const int col = colPtr(j);
+      double u = col < nNo ? U(col) : remote(col - nNo);
       for (int m = 0; m < consts::maxNSD; m++) {
         if (m < dof) {
           s[m] += K(m,j) * u;

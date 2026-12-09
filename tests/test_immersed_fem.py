@@ -102,3 +102,27 @@ def test_square_tube_2d_fixed_solid_face():
         values = solid.point_data[field]
         assert np.all(values[left] == 0.0), f"{field} on the fixed face is not zero"
         assert np.abs(values[~left]).max() > 0.0, f"{field} is zero everywhere"
+
+
+def test_square_tube_2d_ns_solver(n_proc):
+    """The segregated NS linear solver gives the GMRES solution.
+
+    Immersed coupling adds matrix columns for other ranks' nodes, which the
+    block solver must read. It solves to the same tolerance as GMRES (1e-4),
+    so fields are compared relative to their largest value.
+    """
+    folder = os.path.join("cases", base_folder, "square_tube_2d")
+    fluid = run_by_name(
+        folder, "solver_ns.xml", 3, n_proc=n_proc, result_prefix="result_fluid_"
+    )
+    solid = meshio.read(os.path.join(folder, f"{n_proc}-procs", "result_solid_003.vtu"))
+    for part, result, fields in (
+        ("fluid", fluid, fields_fluid),
+        ("solid", solid, ["Displacement", "Velocity"]),
+    ):
+        baseline = meshio.read(os.path.join(folder, f"result_{part}_003.vtu"))
+        for field in fields:
+            a = result.point_data[field]
+            b = baseline.point_data[field][:, : a.shape[1]] if a.ndim > 1 else baseline.point_data[field]
+            rel = np.max(np.abs(a - b)) / np.max(np.abs(b))
+            assert rel < 1.0e-4, f"{part} {field} differs from GMRES by {rel:.2e} on {n_proc} ranks"
