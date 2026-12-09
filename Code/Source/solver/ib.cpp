@@ -221,6 +221,177 @@ bool evaluate_fluid_trace(const ComMod& com_mod, const mshType& mesh, const int 
   return true;
 }
 
+/// @brief Bounding box of a fluid element, padded so that every point the
+/// element can accept lies inside it.
+///
+/// First-order elements are padded like evaluate_fluid_trace's own box test.
+/// Higher-order elements are padded by 10% of their size since curved edges
+/// can lie outside the box of their nodes.
+void padded_element_box(const ComMod& com_mod, const mshType& mesh, const int e,
+    std::array<double,3>& lo, std::array<double,3>& hi)
+{
+  const int nsd = com_mod.nsd;
+  lo.fill(0.0);
+  hi.fill(0.0);
+  double extent = 0.0;
+  for (int i = 0; i < nsd; i++) {
+    lo[i] = std::numeric_limits<double>::max();
+    hi[i] = std::numeric_limits<double>::lowest();
+    for (int a = 0; a < mesh.eNoN; a++) {
+      const double value = com_mod.x(i,mesh.IEN(a,e));
+      lo[i] = std::min(lo[i], value);
+      hi[i] = std::max(hi[i], value);
+    }
+    extent = std::max(extent, hi[i] - lo[i]);
+  }
+
+  const double relative_pad = first_order_fluid_element(mesh) ? 1.0e-8 : 0.1;
+  for (int i = 0; i < nsd; i++) {
+    const double eps = 64.0 * std::numeric_limits<double>::epsilon() *
+        std::max(1.0, std::max(std::abs(lo[i]), std::abs(hi[i])));
+    const double pad = 2.0 * eps + relative_pad * extent;
+    lo[i] -= pad;
+    hi[i] += pad;
+  }
+}
+
+
+/// @brief Cell of the fluid element grid in direction i that holds coordinate x.
+int fluid_grid_cell(const ibElementGridType& grid, const double x, const int i)
+{
+  const int c = static_cast<int>(std::floor((x - grid.lo[i]) / grid.cell));
+  return std::min(std::max(c, 0), grid.dims[i] - 1);
+}
+
+
+/// @brief Bin this rank's elements of the background fluid domain on a uniform grid.
+///
+/// The fluid mesh does not move, so the grid is built once.
+void build_fluid_element_grid(ComMod& com_mod, const int fluid_domain)
+{
+  auto& grid = com_mod.ib.fluidGrid;
+  if (grid.built && grid.fluidDomain == fluid_domain) {
+    return;
+  }
+
+  const int nsd = com_mod.nsd;
+  grid = ibElementGridType();
+  grid.fluidDomain = fluid_domain;
+  grid.built = true;
+
+  std::vector<std::pair<int,int>> elements;
+  std::vector<std::array<double,3>> box_lo, box_hi;
+  std::array<double,3> lo, hi;
+  lo.fill(std::numeric_limits<double>::max());
+  hi.fill(std::numeric_limits<double>::lowest());
+  double mean_extent = 0.0;
+
+  for (int iM = 0; iM < com_mod.nMsh; iM++) {
+    const auto& mesh = com_mod.msh[iM];
+    for (int e = 0; e < mesh.nEl; e++) {
+      if (mesh.eId.size() == 0 || !utils::btest(mesh.eId(e), fluid_domain)) {
+        continue;
+      }
+      std::array<double,3> elo, ehi;
+      padded_element_box(com_mod, mesh, e, elo, ehi);
+      double extent = 0.0;
+      for (int i = 0; i < nsd; i++) {
+        lo[i] = std::min(lo[i], elo[i]);
+        hi[i] = std::max(hi[i], ehi[i]);
+        extent = std::max(extent, ehi[i] - elo[i]);
+      }
+      mean_extent += extent;
+      elements.emplace_back(iM, e);
+      box_lo.push_back(elo);
+      box_hi.push_back(ehi);
+    }
+  }
+
+  const int n_elements = static_cast<int>(elements.size());
+  if (n_elements == 0) {
+    grid.start.assign(2, 0);
+    return;
+  }
+
+  // Cells about the size of an element, with at most a few cells per element.
+  mean_extent /= static_cast<double>(n_elements);
+  double cell = mean_extent;
+  double n_cells = 1.0;
+  for (int i = 0; i < nsd; i++) {
+    n_cells *= std::max(1.0, std::ceil((hi[i] - lo[i]) / cell));
+  }
+  const double max_cells = 4.0 * n_elements + 64.0;
+  if (n_cells > max_cells) {
+    cell *= std::pow(n_cells / max_cells, 1.0 / nsd);
+  }
+
+  grid.lo = lo;
+  grid.cell = cell;
+  int total_cells = 1;
+  for (int i = 0; i < nsd; i++) {
+    grid.dims[i] = std::max(1, static_cast<int>(std::ceil((hi[i] - lo[i]) / cell)));
+    total_cells *= grid.dims[i];
+  }
+
+  auto for_each_cell = [&](const int k, auto&& visit) {
+    std::array<int,3> c0{0, 0, 0}, c1{0, 0, 0};
+    for (int i = 0; i < nsd; i++) {
+      c0[i] = fluid_grid_cell(grid, box_lo[k][i], i);
+      c1[i] = fluid_grid_cell(grid, box_hi[k][i], i);
+    }
+    for (int iz = c0[2]; iz <= c1[2]; iz++) {
+      for (int iy = c0[1]; iy <= c1[1]; iy++) {
+        for (int ix = c0[0]; ix <= c1[0]; ix++) {
+          visit((iz * grid.dims[1] + iy) * grid.dims[0] + ix);
+        }
+      }
+    }
+  };
+
+  grid.start.assign(total_cells + 1, 0);
+  for (int k = 0; k < n_elements; k++) {
+    for_each_cell(k, [&](const int c) { grid.start[c + 1]++; });
+  }
+  for (int c = 0; c < total_cells; c++) {
+    grid.start[c + 1] += grid.start[c];
+  }
+  grid.elems.resize(grid.start[total_cells]);
+  std::vector<int> fill(grid.start.begin(), grid.start.end() - 1);
+  for (int k = 0; k < n_elements; k++) {
+    for_each_cell(k, [&](const int c) { grid.elems[fill[c]++] = elements[k]; });
+  }
+}
+
+
+/// @brief Fluid elements of this rank whose padded bounding box may hold x.
+///
+/// Returns nullptr when the grid has not been built, so the caller searches all elements.
+const std::pair<int,int>* fluid_grid_candidates(const ComMod& com_mod, const int fluid_domain,
+    const Vector<double>& x, int& count)
+{
+  const auto& grid = com_mod.ib.fluidGrid;
+  count = 0;
+  if (!grid.built || grid.fluidDomain != fluid_domain) {
+    return nullptr;
+  }
+  if (grid.elems.empty()) {
+    return grid.elems.data();
+  }
+
+  const int nsd = com_mod.nsd;
+  std::array<int,3> c{0, 0, 0};
+  for (int i = 0; i < nsd; i++) {
+    const double upper = grid.lo[i] + grid.cell * grid.dims[i];
+    if (x(i) < grid.lo[i] || x(i) > upper) {
+      return grid.elems.data();
+    }
+    c[i] = fluid_grid_cell(grid, x(i), i);
+  }
+  const int cell = (c[2] * grid.dims[1] + c[1]) * grid.dims[0] + c[0];
+  count = grid.start[cell + 1] - grid.start[cell];
+  return grid.elems.data() + grid.start[cell];
+}
+
 std::vector<int> fluid_trace_key(const ifemCouplingType& trace)
 {
   std::vector<int> key(trace.fluidGlobalNodes.begin(), trace.fluidGlobalNodes.end());
@@ -255,27 +426,42 @@ bool locate_background_fluid_trace(const ComMod& com_mod, const Vector<double>& 
   }
   bool found = false;
   std::vector<int> best_key;
-  for (int iM = 0; iM < com_mod.nMsh; iM++) {
+  auto try_element = [&](const int iM, const int e) {
     const auto& mesh = com_mod.msh[iM];
-    for (int e = 0; e < mesh.nEl; e++) {
-      if (mesh.eId.size() == 0 || !utils::btest(mesh.eId(e), fluid_domain)) {
-        continue;
-      }
-      Vector<double> N;
-      if (!evaluate_fluid_trace(com_mod, mesh, e, x, N)) {
-        continue;
-      }
-      ifemCouplingType candidate;
-      candidate.fluidMesh = iM;
-      set_fluid_trace_nodes(com_mod, mesh, e, N, candidate);
-      const auto key = fluid_trace_key(candidate);
-      if (!found || key < best_key) {
-        candidate.ibNode = trace.ibNode;
-        candidate.ibGlobalNode = trace.ibGlobalNode;
-        trace = std::move(candidate);
-        best_key = key;
-        found = true;
-      }
+    if (mesh.eId.size() == 0 || !utils::btest(mesh.eId(e), fluid_domain)) {
+      return;
+    }
+    Vector<double> N;
+    if (!evaluate_fluid_trace(com_mod, mesh, e, x, N)) {
+      return;
+    }
+    ifemCouplingType candidate;
+    candidate.fluidMesh = iM;
+    set_fluid_trace_nodes(com_mod, mesh, e, N, candidate);
+    const auto key = fluid_trace_key(candidate);
+    if (!found || key < best_key) {
+      candidate.ibNode = trace.ibNode;
+      candidate.ibGlobalNode = trace.ibGlobalNode;
+      trace = std::move(candidate);
+      best_key = key;
+      found = true;
+    }
+  };
+
+  // Every element that can accept x is in x's grid cell, and the smallest key
+  // wins, so the result is the same as searching all elements.
+  int n_candidates = 0;
+  const auto* candidates = fluid_grid_candidates(com_mod, fluid_domain, x, n_candidates);
+  if (candidates != nullptr) {
+    for (int k = 0; k < n_candidates; k++) {
+      try_element(candidates[k].first, candidates[k].second);
+    }
+    return found;
+  }
+
+  for (int iM = 0; iM < com_mod.nMsh; iM++) {
+    for (int e = 0; e < com_mod.msh[iM].nEl; e++) {
+      try_element(iM, e);
     }
   }
   return found;
@@ -1768,6 +1954,7 @@ void build_coupling_rows(ComMod& com_mod, const int fluid_domain, const std::str
   auto& ib_data = com_mod.ib;
   ib_data.ifemCoupling.resize(ib_data.tnNo);
   ib_data.ifemRemoteCoupling.clear();
+  build_fluid_element_grid(com_mod, fluid_domain);
 
   int missed_nodes = 0;
   int first_missed_node = -1;
@@ -1980,6 +2167,7 @@ void initialize_immersed_meshes(ComMod& com_mod) {
   ib_data.vmsH.clear();
   ib_data.vmsSurfaceFacets.clear();
   ib_data.vmsSurfaceFacetsFound = false;
+  ib_data.fluidGrid = ibElementGridType();
 
   std::vector<int> immersed_mesh_indices;
   std::unordered_map<int,int> global_to_ib;

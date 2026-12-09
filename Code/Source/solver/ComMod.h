@@ -1421,6 +1421,31 @@ class ifemCouplingType
 };
 
 
+/// @brief Uniform grid that bins the background fluid elements of one rank by
+/// bounding box, for locating immersed points.
+class ibElementGridType
+{
+  public:
+    /// @brief Whether the grid has been built.
+    bool built = false;
+
+    /// @brief Fluid domain whose elements are binned.
+    int fluidDomain = -1;
+
+    /// @brief Lower corner and cell size of the grid.
+    std::array<double,3> lo{};
+    double cell = 0.0;
+
+    /// @brief Number of cells in each direction.
+    std::array<int,3> dims{1, 1, 1};
+
+    /// @brief Offsets into elems for each cell (size = number of cells + 1).
+    std::vector<int> start;
+
+    /// @brief (mesh, element) pairs whose bounding box overlaps each cell.
+    std::vector<std::pair<int,int>> elems;
+};
+
 /// @brief Immersed Boundary (IB) data type
 //
 class ibType
@@ -1485,6 +1510,9 @@ class ibType
 
     /// @brief Nodal VMS stabilization factor s on local nodes (empty when s is 1 everywhere).
     Vector<double> vmsS;
+
+    /// @brief Background fluid element grid used to locate immersed nodes.
+    ibElementGridType fluidGrid;
 
     /// @brief Velocity (new)
     Array<double> Yb;
