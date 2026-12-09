@@ -1277,7 +1277,11 @@ class eqType
     std::string immersed_interpolation;
     int immersed_fluid_domain = -1;
     int immersed_solid_domain = -1;
+
+    /// @brief Fluid VMS scaling factor s (Eq. 3 of Black et al. 2026) near the solid surface.
     double immersed_vms_stabilization_s = 1.0;
+
+    /// @brief Width of the band around the solid surface where s applies, in fluid element sizes.
     double immersed_vms_stabilization_width = 1.0;
 
     /// @brief Body force associated with this equation
@@ -1469,8 +1473,18 @@ class ibType
     /// @brief IB position coordinates
     Array<double> x;
 
-    /// @brief Current immersed-node positions used by fluid stabilization.
-    Array<double> vmsX;
+    /// @brief Surface facets of the immersed solid owned by this rank, as
+    /// IB_MAX_FACET_NODES (4) immersed-node indices per facet padded with -1.
+    std::vector<int> vmsSurfaceFacets;
+
+    /// @brief Whether vmsSurfaceFacets has been found.
+    bool vmsSurfaceFacetsFound = false;
+
+    /// @brief Average size of the fluid elements around each local node.
+    Vector<double> vmsH;
+
+    /// @brief Nodal VMS stabilization factor s on local nodes (empty when s is 1 everywhere).
+    Vector<double> vmsS;
 
     /// @brief Velocity (new)
     Array<double> Yb;

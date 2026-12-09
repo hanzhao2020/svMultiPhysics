@@ -21,40 +21,6 @@
 
 namespace fluid {
 
-namespace {
-
-double element_length_from_metric(const Array<double>& Kxi, const int nsd)
-{
-  double trace = 0.0;
-  for (int i = 0; i < nsd; i++) {
-    trace += Kxi(i,i);
-  }
-
-  if (trace <= 0.0) {
-    return 0.0;
-  }
-
-  return std::sqrt(static_cast<double>(nsd) / trace);
-}
-
-
-Vector<double> quadrature_point(const int nsd, const Vector<double>& N, const Array<double>& x)
-{
-  Vector<double> xq(nsd);
-  xq = 0.0;
-
-  for (int a = 0; a < N.size(); a++) {
-    for (int i = 0; i < nsd; i++) {
-      xq(i) += N(a) * x(i,a);
-    }
-  }
-
-  return xq;
-}
-
-}
-
-
 void b_fluid(ComMod& com_mod, const int eNoN, const double w, const Vector<double>& N, const Vector<double>& y, 
     const double h, const Vector<double>& nV, Array<double>& lR, Array3<double>& lK)
 {
@@ -697,9 +663,7 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
           urisFactorTotal = urisFactorTotalEl(g);
           urisValveVelTermTotal = urisValveVelTermTotalEl.rcol(g);
         }
-        const double h = element_length_from_metric(ksix, nsd);
-        const auto xq = quadrature_point(nsd, N0, xwl);
-        const double ib_vms_s = ib::ib_vms_stabilization_s(com_mod, xq, h);
+        const double ib_vms_s = ib::interpolate_vms_stabilization_s(com_mod, ptr, N1);
         fluid_3d_m(com_mod, vmsStab, fs[0].eNoN, fs[1].eNoN, w, ksix, N0, N1, 
             Nwx, Nqx, Nwxx, al, yl, bfl, lR, lK, brinkman_inverse_permeability,
             urisFactorTotal, urisValveVelTermTotal, ib_vms_s);
@@ -707,9 +671,7 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
       } else if (nsd == 2) {
         auto N0 = fs[0].N.rcol(g); 
         auto N1 = fs[1].N.rcol(g); 
-        const double h = element_length_from_metric(ksix, nsd);
-        const auto xq = quadrature_point(nsd, N0, xwl);
-        const double ib_vms_s = ib::ib_vms_stabilization_s(com_mod, xq, h);
+        const double ib_vms_s = ib::interpolate_vms_stabilization_s(com_mod, ptr, N1);
         fluid_2d_m(com_mod, vmsStab, fs[0].eNoN, fs[1].eNoN, w, ksix, N0, N1, 
             Nwx, Nqx, Nwxx, al, yl, bfl, lR, lK, brinkman_inverse_permeability, ib_vms_s);
       }
@@ -767,9 +729,7 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
           urisFactorTotal = urisFactorTotalEl(g);
           urisValveVelTermTotal = urisValveVelTermTotalEl.rcol(g);
         }
-        const double h = element_length_from_metric(ksix, nsd);
-        const auto xq = quadrature_point(nsd, N0, xwl);
-        const double ib_vms_s = ib::ib_vms_stabilization_s(com_mod, xq, h);
+        const double ib_vms_s = ib::interpolate_vms_stabilization_s(com_mod, ptr, N1);
         fluid_3d_c(com_mod, vmsStab, fs[0].eNoN, fs[1].eNoN, w, ksix, N0, N1, 
               Nwx, Nqx, Nwxx, al, yl, bfl, lR, lK, brinkman_inverse_permeability,
               urisFactorTotal, urisValveVelTermTotal, ib_vms_s);
@@ -777,9 +737,7 @@ void construct_fluid(ComMod& com_mod, const mshType& lM, const SolutionStates& s
       } else if (nsd == 2) {
         auto N0 = fs[0].N.rcol(g); 
         auto N1 = fs[1].N.rcol(g); 
-        const double h = element_length_from_metric(ksix, nsd);
-        const auto xq = quadrature_point(nsd, N0, xwl);
-        const double ib_vms_s = ib::ib_vms_stabilization_s(com_mod, xq, h);
+        const double ib_vms_s = ib::interpolate_vms_stabilization_s(com_mod, ptr, N1);
         fluid_2d_c(com_mod, vmsStab, fs[0].eNoN, fs[1].eNoN, w, ksix, N0, N1, 
               Nwx, Nqx, Nwxx, al, yl, bfl, lR, lK, brinkman_inverse_permeability, ib_vms_s);
       }

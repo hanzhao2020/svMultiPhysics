@@ -24,7 +24,8 @@ void project_fluid_increment_to_solid(ComMod& com_mod);
 
 void project_fluid_velocity_to_solid(ComMod& com_mod, SolutionStates& solutions);
 
-double ib_vms_stabilization_s(const ComMod& com_mod, const Vector<double>& x, double h);
+double interpolate_vms_stabilization_s(const ComMod& com_mod, const Vector<int>& nodes,
+    const Vector<double>& N);
 
 void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM, const SolutionStates& solutions);
 

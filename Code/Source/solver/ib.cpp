@@ -14,8 +14,10 @@
 #include "solid/sv_struct.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -27,6 +29,9 @@
 namespace ib {
 
 constexpr int IFEM_GRAPH_ELEMENT_RING_LAYERS = 1;
+
+/// @brief Most corner nodes on a solid element facet (quadrilateral faces).
+constexpr int IB_MAX_FACET_NODES = 4;
 
 namespace {
 
@@ -321,31 +326,485 @@ void allgatherv_double(const ComMod& com_mod, const std::vector<double>& local,
 }
 
 
-void update_vms_stabilization_points(ComMod& com_mod)
+/// @brief Corner-node facets of a solid element, as local node indices in element order.
+const std::vector<std::vector<int>>& element_surface_facets(const consts::ElementType type)
 {
+  using consts::ElementType;
+  static const std::vector<std::vector<int>> tri{{0,1}, {1,2}, {2,0}};
+  static const std::vector<std::vector<int>> quad{{0,1}, {1,2}, {2,3}, {3,0}};
+  static const std::vector<std::vector<int>> tet{{0,1,2}, {0,1,3}, {1,2,3}, {0,2,3}};
+  static const std::vector<std::vector<int>> hex{{0,1,2,3}, {4,5,6,7}, {0,1,5,4},
+      {1,2,6,5}, {2,3,7,6}, {3,0,4,7}};
+  static const std::vector<std::vector<int>> wedge{{0,1,2}, {3,4,5}, {0,1,4,3},
+      {1,2,5,4}, {2,0,3,5}};
+
+  switch (type) {
+    case ElementType::TRI3:
+    case ElementType::TRI6:
+      return tri;
+    case ElementType::QUD4:
+    case ElementType::QUD8:
+    case ElementType::QUD9:
+      return quad;
+    case ElementType::TET4:
+    case ElementType::TET10:
+      return tet;
+    case ElementType::HEX8:
+    case ElementType::HEX20:
+    case ElementType::HEX27:
+      return hex;
+    case ElementType::WDG:
+      return wedge;
+    default:
+      throw std::runtime_error("[ib] VMS_stabilization_s does not support immersed solid element type " +
+          std::to_string(static_cast<int>(type)) + ".");
+  }
+}
+
+
+/// @brief Find the facets of the immersed solid's surface that this rank's elements own.
+///
+/// A facet is on the surface when exactly one solid element of the whole
+/// (partitioned) mesh has it. Facets on partition boundaries belong to one
+/// element on each of two ranks, so they are found by gathering the facets that
+/// appear once locally and dropping those that appear on two ranks.
+void find_solid_surface_facets(ComMod& com_mod, const int solid_domain)
+{
+  using FacetKey = std::array<int,IB_MAX_FACET_NODES>;
   auto& ib_data = com_mod.ib;
   const int nsd = com_mod.nsd;
-  std::vector<double> local_points;
-  local_points.reserve(nsd * ib_data.tnNo);
+  const int cEq = com_mod.cEq;
+  const auto& eq = com_mod.eq[cEq];
 
-  for (int a = 0; a < ib_data.tnNo; a++) {
-    for (int i = 0; i < nsd; i++) {
-      local_points.push_back(ib_data.x(i,a) + ib_data.Ubk(i,a));
+  struct LocalFacet {
+    FacetKey nodes;
+    int count;
+  };
+  std::map<FacetKey,LocalFacet> local_facets;
+
+  for (const auto& ib_mesh : ib_data.msh) {
+    if (!mesh_has_domain(ib_mesh, solid_domain)) {
+      continue;
+    }
+    if (consts::element_dimension.at(ib_mesh.eType) != nsd) {
+      throw std::runtime_error("[ib] VMS_stabilization_s requires immersed solid elements with the "
+          "same dimension as the fluid.");
+    }
+
+    const auto& facets = element_surface_facets(ib_mesh.eType);
+    for (int e = 0; e < ib_mesh.nEl; e++) {
+      const int iDmn = all_fun::domain(com_mod, ib_mesh, cEq, e);
+      if (eq.dmn[iDmn].phys != consts::EquationType::phys_struct) {
+        continue;
+      }
+
+      for (const auto& facet : facets) {
+        FacetKey key, nodes;
+        key.fill(-1);
+        nodes.fill(-1);
+        const int n = static_cast<int>(facet.size());
+        for (int k = 0; k < n; k++) {
+          nodes[k] = ib_mesh.IEN(facet[k], e);
+          key[k] = local_to_global_node(com_mod, ib_data.gN(nodes[k]));
+        }
+        std::sort(key.begin(), key.begin() + n);
+
+        auto inserted = local_facets.emplace(key, LocalFacet{nodes, 1});
+        if (!inserted.second) {
+          inserted.first->second.count++;
+        }
+      }
     }
   }
 
-  std::vector<double> points;
-  if (com_mod.cm.seq()) {
-    points = std::move(local_points);
-  } else {
-    allgatherv_double(com_mod, local_points, points);
+  std::vector<int> local_keys;
+  for (const auto& entry : local_facets) {
+    if (entry.second.count == 1) {
+      local_keys.insert(local_keys.end(), entry.first.begin(), entry.first.end());
+    }
   }
 
-  const int n_points = static_cast<int>(points.size()) / nsd;
-  ib_data.vmsX.resize(nsd, n_points);
-  for (int a = 0; a < n_points; a++) {
+  std::map<FacetKey,int> global_count;
+  if (!com_mod.cm.seq()) {
+    std::vector<int> all_keys;
+    allgatherv_int(com_mod, local_keys, all_keys);
+    for (size_t f = 0; f + IB_MAX_FACET_NODES <= all_keys.size(); f += IB_MAX_FACET_NODES) {
+      FacetKey key;
+      std::copy(all_keys.begin() + f, all_keys.begin() + f + IB_MAX_FACET_NODES, key.begin());
+      global_count[key]++;
+    }
+  }
+
+  ib_data.vmsSurfaceFacets.clear();
+  for (const auto& entry : local_facets) {
+    if (entry.second.count != 1) {
+      continue;
+    }
+    if (!com_mod.cm.seq() && global_count.at(entry.first) != 1) {
+      continue;
+    }
+    const auto& nodes = entry.second.nodes;
+    ib_data.vmsSurfaceFacets.insert(ib_data.vmsSurfaceFacets.end(), nodes.begin(), nodes.end());
+  }
+  ib_data.vmsSurfaceFacetsFound = true;
+}
+
+
+/// @brief Average size of the fluid elements around each local node.
+///
+/// The size of an element is the largest side of its bounding box. Sums and
+/// counts are added over ranks so a node shared by ranks gets the same value
+/// on each of them.
+void compute_fluid_node_sizes(ComMod& com_mod)
+{
+  const int nsd = com_mod.nsd;
+  const int tnNo = com_mod.tnNo;
+  const int cEq = com_mod.cEq;
+  const auto& eq = com_mod.eq[cEq];
+  Vector<double> size_sum(tnNo), count(tnNo);
+  size_sum = 0.0;
+  count = 0.0;
+
+  for (const auto& mesh : com_mod.msh) {
+    for (int e = 0; e < mesh.nEl; e++) {
+      const int iDmn = all_fun::domain(com_mod, mesh, cEq, e);
+      if (eq.dmn[iDmn].phys != consts::EquationType::phys_fluid) {
+        continue;
+      }
+
+      double size = 0.0;
+      for (int i = 0; i < nsd; i++) {
+        double lo = std::numeric_limits<double>::max();
+        double hi = std::numeric_limits<double>::lowest();
+        for (int a = 0; a < mesh.eNoN; a++) {
+          const double xi = com_mod.x(i,mesh.IEN(a,e));
+          lo = std::min(lo, xi);
+          hi = std::max(hi, xi);
+        }
+        size = std::max(size, hi - lo);
+      }
+
+      for (int a = 0; a < mesh.eNoN; a++) {
+        const int Ac = mesh.IEN(a,e);
+        size_sum(Ac) += size;
+        count(Ac) += 1.0;
+      }
+    }
+  }
+
+  all_fun::commu(com_mod, size_sum);
+  all_fun::commu(com_mod, count);
+
+  auto& node_size = com_mod.ib.vmsH;
+  node_size.resize(tnNo);
+  for (int a = 0; a < tnNo; a++) {
+    node_size(a) = count(a) > 0.0 ? size_sum(a) / count(a) : 0.0;
+  }
+}
+
+
+/// @brief A segment (2 vertices) or triangle (3 vertices) of the solid surface, in 3D coordinates.
+struct SurfaceSimplex {
+  int n = 0;
+  std::array<std::array<double,3>,3> v{};
+};
+
+
+std::array<double,3> sub3(const std::array<double,3>& a, const std::array<double,3>& b)
+{
+  return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+
+double dot3(const std::array<double,3>& a, const std::array<double,3>& b)
+{
+  return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+
+
+/// @brief Squared distance from p to a segment or triangle.
+///
+/// The triangle case is the closest-point test of Ericson, Real-Time Collision
+/// Detection (2005), Sec. 5.1.5.
+double squared_distance(const std::array<double,3>& p, const SurfaceSimplex& s)
+{
+  const auto& a = s.v[0];
+  const auto& b = s.v[1];
+  const auto ab = sub3(b, a);
+  const auto ap = sub3(p, a);
+
+  auto dist2_to = [&p](const std::array<double,3>& q) {
+    const auto d = sub3(p, q);
+    return dot3(d, d);
+  };
+  auto along = [&a](const std::array<double,3>& d, const double t) {
+    return std::array<double,3>{a[0] + t*d[0], a[1] + t*d[1], a[2] + t*d[2]};
+  };
+
+  if (s.n == 2) {
+    const double len2 = dot3(ab, ab);
+    const double t = len2 > 0.0 ? std::clamp(dot3(ap, ab) / len2, 0.0, 1.0) : 0.0;
+    return dist2_to(along(ab, t));
+  }
+
+  const auto& c = s.v[2];
+  const auto ac = sub3(c, a);
+  const double d1 = dot3(ab, ap);
+  const double d2 = dot3(ac, ap);
+  if (d1 <= 0.0 && d2 <= 0.0) {
+    return dist2_to(a);
+  }
+
+  const auto bp = sub3(p, b);
+  const double d3 = dot3(ab, bp);
+  const double d4 = dot3(ac, bp);
+  if (d3 >= 0.0 && d4 <= d3) {
+    return dist2_to(b);
+  }
+
+  const double vc = d1*d4 - d3*d2;
+  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+    return dist2_to(along(ab, d1 / (d1 - d3)));
+  }
+
+  const auto cp = sub3(p, c);
+  const double d5 = dot3(ab, cp);
+  const double d6 = dot3(ac, cp);
+  if (d6 >= 0.0 && d5 <= d6) {
+    return dist2_to(c);
+  }
+
+  const double vb = d5*d2 - d1*d6;
+  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+    return dist2_to(along(ac, d2 / (d2 - d6)));
+  }
+
+  const double va = d3*d6 - d5*d4;
+  if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+    const double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+    return dist2_to({b[0] + w*(c[0] - b[0]), b[1] + w*(c[1] - b[1]), b[2] + w*(c[2] - b[2])});
+  }
+
+  const double denom = 1.0 / (va + vb + vc);
+  const double v = vb * denom;
+  const double w = vc * denom;
+  return dist2_to({a[0] + ab[0]*v + ac[0]*w, a[1] + ab[1]*v + ac[1]*w, a[2] + ab[2]*v + ac[2]*w});
+}
+
+
+/// @brief Gather the current solid surface from all ranks as segments (2D) or triangles (3D).
+std::vector<SurfaceSimplex> gather_solid_surface(const ComMod& com_mod)
+{
+  const auto& ib_data = com_mod.ib;
+  const int nsd = com_mod.nsd;
+  const int stride = IB_MAX_FACET_NODES * 3;
+  const auto& facets = ib_data.vmsSurfaceFacets;
+
+  // Each facet is sent as IB_MAX_FACET_NODES points; a padded vertex is NaN.
+  std::vector<double> local;
+  local.reserve(facets.size() * 3);
+  for (size_t k = 0; k < facets.size(); k++) {
+    const int a = facets[k];
+    for (int i = 0; i < 3; i++) {
+      if (a < 0) {
+        local.push_back(std::numeric_limits<double>::quiet_NaN());
+      } else {
+        local.push_back(i < nsd ? ib_data.x(i,a) + ib_data.Ubk(i,a) : 0.0);
+      }
+    }
+  }
+
+  std::vector<double> all;
+  if (com_mod.cm.seq()) {
+    all = std::move(local);
+  } else {
+    allgatherv_double(com_mod, local, all);
+  }
+
+  std::vector<SurfaceSimplex> simplices;
+  for (size_t f = 0; f + stride <= all.size(); f += stride) {
+    std::array<std::array<double,3>,IB_MAX_FACET_NODES> v;
+    int n = 0;
+    for (int k = 0; k < IB_MAX_FACET_NODES; k++) {
+      if (std::isnan(all[f + 3*k])) {
+        break;
+      }
+      for (int i = 0; i < 3; i++) {
+        v[k][i] = all[f + 3*k + i];
+      }
+      n++;
+    }
+
+    // Split facets into triangles that share the first vertex.
+    if (n == 2) {
+      SurfaceSimplex s;
+      s.n = 2;
+      s.v[0] = v[0];
+      s.v[1] = v[1];
+      simplices.push_back(s);
+    } else {
+      for (int k = 1; k + 1 < n; k++) {
+        SurfaceSimplex s;
+        s.n = 3;
+        s.v[0] = v[0];
+        s.v[1] = v[k];
+        s.v[2] = v[k+1];
+        simplices.push_back(s);
+      }
+    }
+  }
+
+  return simplices;
+}
+
+
+/// @brief Set the nodal VMS stabilization factor s on the fluid nodes.
+///
+/// Following Sec. 2.1 of Black et al. (2026), s is VMS_stabilization_s at the
+/// fluid nodes within VMS_stabilization_width element sizes of the current
+/// solid surface and 1 elsewhere. The fluid assembly interpolates it with the
+/// pressure basis, which gives a smooth transition over one element.
+void update_vms_stabilization_field(ComMod& com_mod, const int solid_domain)
+{
+  auto& ib_data = com_mod.ib;
+  const auto& eq = com_mod.eq[com_mod.cEq];
+  const double s_value = eq.immersed_vms_stabilization_s;
+  const double width = eq.immersed_vms_stabilization_width;
+  if (s_value <= 1.0 || width <= 0.0) {
+    ib_data.vmsS.clear();
+    return;
+  }
+
+  if (!ib_data.vmsSurfaceFacetsFound) {
+    find_solid_surface_facets(com_mod, solid_domain);
+  }
+  if (ib_data.vmsH.size() != com_mod.tnNo) {
+    compute_fluid_node_sizes(com_mod);
+  }
+
+  const std::vector<SurfaceSimplex> surface = gather_solid_surface(com_mod);
+  const int nsd = com_mod.nsd;
+  const int tnNo = com_mod.tnNo;
+  ib_data.vmsS.resize(tnNo);
+  ib_data.vmsS = 1.0;
+  if (surface.empty()) {
+    return;
+  }
+
+  double max_radius = 0.0;
+  for (int a = 0; a < tnNo; a++) {
+    max_radius = std::max(max_radius, width * ib_data.vmsH(a));
+  }
+  if (max_radius <= 0.0) {
+    return;
+  }
+
+  // Bin the surface on a uniform grid with cells at least as large as the
+  // search radius and the average simplex.
+  std::array<double,3> lo, hi;
+  lo.fill(std::numeric_limits<double>::max());
+  hi.fill(std::numeric_limits<double>::lowest());
+  double mean_extent = 0.0;
+  for (const auto& s : surface) {
+    double extent = 0.0;
+    for (int i = 0; i < 3; i++) {
+      double slo = s.v[0][i], shi = s.v[0][i];
+      for (int k = 1; k < s.n; k++) {
+        slo = std::min(slo, s.v[k][i]);
+        shi = std::max(shi, s.v[k][i]);
+      }
+      lo[i] = std::min(lo[i], slo);
+      hi[i] = std::max(hi[i], shi);
+      extent = std::max(extent, shi - slo);
+    }
+    mean_extent += extent;
+  }
+  mean_extent /= static_cast<double>(surface.size());
+  const double cell = std::max(max_radius, mean_extent);
+
+  std::array<double,3> origin;
+  for (int i = 0; i < 3; i++) {
+    origin[i] = lo[i] - cell;
+  }
+  constexpr long long GRID_RANGE = 1 << 20;
+  auto cell_index = [&](const double x, const int i) {
+    return static_cast<long long>(std::floor((x - origin[i]) / cell));
+  };
+  auto cell_key = [](const long long ix, const long long iy, const long long iz) {
+    return (ix * GRID_RANGE + iy) * GRID_RANGE + iz;
+  };
+  for (int i = 0; i < 3; i++) {
+    if (cell_index(hi[i] + cell, i) >= GRID_RANGE) {
+      throw std::runtime_error("[ib] The immersed solid surface is too large for the "
+          "VMS_stabilization_s search grid.");
+    }
+  }
+
+  std::unordered_map<long long,std::vector<int>> grid;
+  for (int f = 0; f < static_cast<int>(surface.size()); f++) {
+    const auto& s = surface[f];
+    std::array<long long,3> c0, c1;
+    for (int i = 0; i < 3; i++) {
+      double slo = s.v[0][i], shi = s.v[0][i];
+      for (int k = 1; k < s.n; k++) {
+        slo = std::min(slo, s.v[k][i]);
+        shi = std::max(shi, s.v[k][i]);
+      }
+      c0[i] = cell_index(slo, i);
+      c1[i] = cell_index(shi, i);
+    }
+    for (long long ix = c0[0]; ix <= c1[0]; ix++) {
+      for (long long iy = c0[1]; iy <= c1[1]; iy++) {
+        for (long long iz = c0[2]; iz <= c1[2]; iz++) {
+          grid[cell_key(ix, iy, iz)].push_back(f);
+        }
+      }
+    }
+  }
+
+  for (int a = 0; a < tnNo; a++) {
+    const double radius = width * ib_data.vmsH(a);
+    if (radius <= 0.0) {
+      continue;
+    }
+
+    std::array<double,3> p{0.0, 0.0, 0.0};
+    bool outside = false;
     for (int i = 0; i < nsd; i++) {
-      ib_data.vmsX(i,a) = points[nsd*a + i];
+      p[i] = com_mod.x(i,a);
+      outside = outside || p[i] < lo[i] - radius || p[i] > hi[i] + radius;
+    }
+    if (outside) {
+      continue;
+    }
+
+    std::array<long long,3> c0, c1;
+    for (int i = 0; i < 3; i++) {
+      c0[i] = cell_index(p[i] - radius, i);
+      c1[i] = cell_index(p[i] + radius, i);
+    }
+
+    const double radius2 = radius * radius;
+    bool near = false;
+    for (long long ix = c0[0]; ix <= c1[0] && !near; ix++) {
+      for (long long iy = c0[1]; iy <= c1[1] && !near; iy++) {
+        for (long long iz = c0[2]; iz <= c1[2] && !near; iz++) {
+          const auto it = grid.find(cell_key(ix, iy, iz));
+          if (it == grid.end()) {
+            continue;
+          }
+          for (const int f : it->second) {
+            if (squared_distance(p, surface[f]) <= radius2) {
+              near = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (near) {
+      ib_data.vmsS(a) = s_value;
     }
   }
 }
@@ -1478,44 +1937,23 @@ void build_coupling_rows(ComMod& com_mod, const int fluid_domain, const std::str
   }
 }
 
-/// @brief Return the local VMS stabilization multiplier near the immersed surface.
-double ib_vms_stabilization_s(const ComMod& com_mod, const Vector<double>& x, const double h)
+/// @brief Interpolate the nodal VMS stabilization factor s at a quadrature point.
+///
+/// @param nodes Local node of each element node; the first N.size() are the pressure nodes.
+/// @param N Pressure basis functions at the quadrature point.
+double interpolate_vms_stabilization_s(const ComMod& com_mod, const Vector<int>& nodes,
+    const Vector<double>& N)
 {
-  if (!com_mod.ibFlag) {
+  const auto& s = com_mod.ib.vmsS;
+  if (!com_mod.ibFlag || s.size() == 0) {
     return 1.0;
   }
 
-  const auto& eq = com_mod.eq[com_mod.cEq];
-  const double ib_vms_stab_scale = eq.immersed_vms_stabilization_s;
-  const double width = eq.immersed_vms_stabilization_width;
-  if (ib_vms_stab_scale <= 1.0 || width <= 0.0 || h <= 0.0) {
-    return 1.0;
+  double s_q = 0.0;
+  for (int a = 0; a < N.size(); a++) {
+    s_q += N(a) * s(nodes(a));
   }
-
-  const auto& ib_data = com_mod.ib;
-  if (ib_data.vmsX.ncols() == 0) {
-    return 1.0;
-  }
-
-  const int nsd = com_mod.nsd;
-  const double radius = width * h;
-  const double radius2 = radius * radius;
-
-  for (int a = 0; a < ib_data.vmsX.ncols(); a++) {
-    double dist2 = 0.0;
-
-    for (int i = 0; i < nsd; i++) {
-      const double xs = ib_data.vmsX(i,a);
-      const double dx = x(i) - xs;
-      dist2 += dx * dx;
-    }
-
-    if (dist2 <= radius2) {
-      return ib_vms_stab_scale;
-    }
-  }
-
-  return 1.0;
+  return s_q;
 }
 
 
@@ -1538,6 +1976,10 @@ void initialize_immersed_meshes(ComMod& com_mod) {
   ib_data.nMsh = 0;
   ib_data.tnNo = 0;
   ib_data.msh.clear();
+  ib_data.vmsS.clear();
+  ib_data.vmsH.clear();
+  ib_data.vmsSurfaceFacets.clear();
+  ib_data.vmsSurfaceFacetsFound = false;
 
   std::vector<int> immersed_mesh_indices;
   std::unordered_map<int,int> global_to_ib;
@@ -1575,7 +2017,6 @@ void initialize_immersed_meshes(ComMod& com_mod) {
       ib_data.Ubk.clear();
       ib_data.R.clear();
       ib_data.ifemCoupling.clear();
-      ib_data.vmsX.clear();
       return;
     }
     throw std::runtime_error("[ib::initialize_immersed_meshes] No mesh elements were found for immersed solid domain " +
@@ -1887,7 +2328,7 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
       ib_data.Ubk(i,a) = Dg(i,Ac);
     }
   }
-  update_vms_stabilization_points(com_mod);
+  update_vms_stabilization_field(com_mod, solid_domain);
 
   int current_mesh = -1;
   for (int iM = 0; iM < com_mod.nMsh; iM++) {
