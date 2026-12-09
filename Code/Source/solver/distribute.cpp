@@ -117,6 +117,19 @@ void distribute(Simulation* simulation)
   int task_id = com_mod.cm.idcm();
   all_fun::split_jobs(task_id, nMsh, num_proc, wgt, wrk);
 
+  // For immersed FSI, split every mesh across all ranks. Otherwise a whole
+  // immersed solid mesh can land on ranks with no fluid, and those ranks sit
+  // idle in the linear solve, where solid rows are identity rows.
+  bool ib_flag = com_mod.ibFlag;
+  cm.bcast(cm_mod, &ib_flag);
+  if (ib_flag) {
+    for (int i = 0; i < nMsh; i++) {
+      for (int j = 0; j < num_proc; j++) {
+        wgt(i,j) = wrk[i] / static_cast<double>(num_proc);
+      }
+    }
+  }
+
   #ifdef debug_distribute
   dmsg << " "  << " ";
   dmsg << "Split jobs .. "  << " ";

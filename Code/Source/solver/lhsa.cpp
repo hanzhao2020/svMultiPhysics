@@ -11,47 +11,56 @@
 
 namespace lhsa_ns {
 
+/// @brief Add column col to row of the sparse graph uInd.
+///
+/// Each row of uInd (column 'row' of the array) holds its columns in
+/// increasing order, followed by -1 entries. The position is found by
+/// bisection and only the used part of the row is shifted, so an insertion
+/// costs the length of that row rather than the longest row (mnnzeic), which
+/// the immersed coupling can make long.
+//
 void add_col(const int tnNo, const int row, const int col, int& mnnzeic, Array<int>& uInd)
 {
-  int i = -1;
-
-  while (true) {
-    i = i + 1;
-    if (i == mnnzeic) {
-      resiz(tnNo, mnnzeic, uInd);
+  // Number of used entries: the first -1 (mnnzeic when the row is full).
+  int used = 0;
+  {
+    int hi = mnnzeic;
+    while (used < hi) {
+      const int mid = (used + hi) / 2;
+      if (uInd(mid,row) == -1) {
+        hi = mid;
+      } else {
+        used = mid + 1;
+      }
     }
+  }
 
-    // If current entry is zero, then  fill it up
-    if (uInd(i,row) == -1) {
-       uInd(i,row) = col;
-       break;
+  // First used entry that is not smaller than col.
+  int pos = 0;
+  {
+    int hi = used;
+    while (pos < hi) {
+      const int mid = (pos + hi) / 2;
+      if (uInd(mid,row) < col) {
+        pos = mid + 1;
+      } else {
+        hi = mid;
+      }
     }
+  }
 
-    // If current entry is still smaller, keep going
-    if (col > uInd(i,row)) { 
-      continue;
-    }
+  if (pos < used && uInd(pos,row) == col) {
+    return;
+  }
 
-    // If column entry already exists, exit
-    if (col == uInd(i,row)) { 
-      break;
-    }
+  if (used == mnnzeic) {
+    resiz(tnNo, mnnzeic, uInd);
+  }
 
-    // If we are this point, then then the current entry is bigger.
-    // Shift all the entries from here to the end of the list. If
-    // list is full, we request a larger list, otherwise we shift
-    // and add the item at the current entry position.
-    //
-    if (uInd(mnnzeic-1,row) != -1) {
-      resiz(tnNo, mnnzeic, uInd);
-    }
-
-    for (int j = mnnzeic - 1; j >= i+1; j--) {
-       uInd(j, row) = uInd(j-1, row);
-    }
-    uInd(i,row) = col;
-    break;
-  } 
+  for (int j = used; j > pos; j--) {
+    uInd(j,row) = uInd(j-1,row);
+  }
+  uInd(pos,row) = col;
 }
 
 /// @brief This subroutine assembles the element stiffness matrix into the 

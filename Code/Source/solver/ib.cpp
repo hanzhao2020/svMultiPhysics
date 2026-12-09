@@ -29,7 +29,7 @@
 
 namespace ib {
 
-constexpr int IFEM_GRAPH_ELEMENT_RING_LAYERS = 1;
+constexpr int IFEM_GRAPH_ELEMENT_RING_LAYERS = 0;
 
 /// @brief Most corner nodes on a solid element facet (quadrilateral faces).
 constexpr int IB_MAX_FACET_NODES = 4;
@@ -1445,18 +1445,26 @@ std::vector<int> collect_fluid_graph_nodes(ComMod& com_mod, const int fluid_doma
 void add_ifem_graph_entries(ComMod& com_mod, const std::vector<std::vector<int>>& supports,
     const std::vector<int>& owned_rows, int& mnnzeic, Array<int>& uInd)
 {
+  // The supports of an element's nodes overlap, so add each (row, column)
+  // pair once, with columns in increasing order.
+  std::vector<int> rows, columns;
   for (int a = 0; a < supports.size(); a++) {
-    if (owned_rows[a] == 0) {
-      continue;
+    if (owned_rows[a] != 0) {
+      rows.insert(rows.end(), supports[a].begin(), supports[a].end());
     }
+    columns.insert(columns.end(), supports[a].begin(), supports[a].end());
+  }
+  if (rows.empty()) {
+    return;
+  }
+  std::sort(rows.begin(), rows.end());
+  rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+  std::sort(columns.begin(), columns.end());
+  columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
 
-    const auto& support_A = supports[a];
-    for (const int fluid_A : support_A) {
-      for (const auto& support_B : supports) {
-        for (const int fluid_B : support_B) {
-          lhsa_ns::add_col(com_mod.tnNo, fluid_A, fluid_B, mnnzeic, uInd);
-        }
-      }
+  for (const int fluid_A : rows) {
+    for (const int fluid_B : columns) {
+      lhsa_ns::add_col(com_mod.tnNo, fluid_A, fluid_B, mnnzeic, uInd);
     }
   }
 }
