@@ -14,6 +14,7 @@
 #include "solid/sv_struct.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -49,15 +50,59 @@ int local_to_global_node(const ComMod& com_mod, const int local_node)
 }
 
 
-int global_to_local_node(const ComMod& com_mod, const int global_node)
+/// @brief Maps global node ids to local nodes and sparse-matrix columns.
+///
+/// Built once per sparse-graph build or assembly so lookups are O(1) instead
+/// of a scan over all local nodes. Global nodes that this rank holds no row
+/// for become column-only ghosts (columns tnNo, tnNo+1, ...), which FSILS
+/// imports from their owners.
+class MatrixColumns
 {
-  for (int a = 0; a < com_mod.ltg.size(); a++) {
-    if (com_mod.ltg(a) == global_node) {
-      return a;
+  public:
+    explicit MatrixColumns(ComMod& com_mod) : com_mod_(com_mod)
+    {
+      local_.reserve(com_mod.ltg.size());
+      for (int a = 0; a < com_mod.ltg.size(); a++) {
+        local_.emplace(com_mod.ltg(a), a);
+      }
+      for (int a = 0; a < com_mod.ifemColumnGlobalNodes.size(); a++) {
+        remote_.emplace(com_mod.ifemColumnGlobalNodes(a), a);
+      }
     }
-  }
-  return -1;
-}
+
+    /// @brief Local node of a global node, or -1 if this rank does not hold it.
+    int local_node(const int global_node) const
+    {
+      const auto it = local_.find(global_node);
+      return it == local_.end() ? -1 : it->second;
+    }
+
+    /// @brief Matrix column of a global node, registering a column-only ghost
+    /// if this rank holds no row for it.
+    int column(const int global_node)
+    {
+      const int local = local_node(global_node);
+      if (local >= 0) {
+        return local;
+      }
+
+      const auto it = remote_.find(global_node);
+      if (it != remote_.end()) {
+        return com_mod_.tnNo + it->second;
+      }
+
+      const int remote_index = com_mod_.ifemColumnGlobalNodes.size();
+      com_mod_.ifemColumnGlobalNodes.grow(1);
+      com_mod_.ifemColumnGlobalNodes(remote_index) = global_node;
+      remote_.emplace(global_node, remote_index);
+      return com_mod_.tnNo + remote_index;
+    }
+
+  private:
+    ComMod& com_mod_;
+    std::unordered_map<int,int> local_;
+    std::unordered_map<int,int> remote_;
+};
 
 
 int local_to_global_element(const ComMod& com_mod, const mshType& mesh, const int elem)
@@ -567,35 +612,14 @@ void add_ifem_graph_entries(ComMod& com_mod, const std::vector<std::vector<int>>
 }
 
 
-int matrix_column_for_global_node(ComMod& com_mod, const int global_node)
-{
-  const int local_node = global_to_local_node(com_mod, global_node);
-  if (local_node >= 0) {
-    return local_node;
-  }
-
-  for (int a = 0; a < com_mod.ifemColumnGlobalNodes.size(); a++) {
-    if (com_mod.ifemColumnGlobalNodes(a) == global_node) {
-      return com_mod.tnNo + a;
-    }
-  }
-
-  const int remote_index = com_mod.ifemColumnGlobalNodes.size();
-  // This rank owns no row for this node; FSILS imports it as a column-only ghost.
-  com_mod.ifemColumnGlobalNodes.grow(1);
-  com_mod.ifemColumnGlobalNodes(remote_index) = global_node;
-  return com_mod.tnNo + remote_index;
-}
-
-
-std::vector<int> map_support_to_matrix_columns(ComMod& com_mod,
+std::vector<int> map_support_to_matrix_columns(MatrixColumns& columns,
     const std::vector<int>& global_support)
 {
   std::vector<int> support;
   support.reserve(global_support.size());
 
   for (const int global_node : global_support) {
-    support.push_back(matrix_column_for_global_node(com_mod, global_node));
+    support.push_back(columns.column(global_node));
   }
 
   return support;
@@ -614,7 +638,8 @@ std::vector<int> unique_fluid_owners(const std::vector<const ifemCouplingType*>&
 }
 
 
-void add_remote_ifem_graph_entries(ComMod& com_mod, const int solid_domain,
+void add_remote_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
+    const int solid_domain,
     const std::unordered_map<int, std::vector<int>>& remote_graph_nodes,
     int& mnnzeic, Array<int>& uInd)
 {
@@ -645,6 +670,7 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, const int solid_domain,
         local_records.push_back(ib_mesh.eNoN);
         for (const auto* row : rows) {
           local_records.push_back(row->ibGlobalNode);
+          local_records.push_back(row->fluidElemOwnerRank);
           local_records.push_back(row->fluidGlobalNodes.size());
           for (int n = 0; n < row->fluidGlobalNodes.size(); n++) {
             local_records.push_back(row->fluidGlobalNodes(n));
@@ -663,9 +689,11 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, const int solid_domain,
     const int fluid_owner = records[pos++];
     const int eNoN = records[pos++];
     std::vector<int> ib_global_nodes(eNoN);
+    std::vector<int> row_owners(eNoN);
     std::vector<std::vector<int>> global_supports(eNoN);
     for (int a = 0; a < eNoN; a++) {
       ib_global_nodes[a] = records[pos++];
+      row_owners[a] = records[pos++];
       const int n_support = records[pos++];
       global_supports[a].resize(n_support);
       for (int n = 0; n < n_support; n++) {
@@ -681,15 +709,21 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, const int solid_domain,
     std::vector<int> owned_rows(eNoN, 0);
     supports.reserve(eNoN);
     for (int a = 0; a < eNoN; a++) {
-      const int ib_global_node = ib_global_nodes[a];
-      const auto it = remote_graph_nodes.find(ib_global_node);
-      if (it != remote_graph_nodes.end()) {
+      // Only rows whose trace the sending solid rank selected on this rank are
+      // owned here. Another solid copy of the same node may have selected this
+      // rank too, but that does not make this rank the owner for this element.
+      if (row_owners[a] == rank) {
+        const auto it = remote_graph_nodes.find(ib_global_nodes[a]);
+        if (it == remote_graph_nodes.end()) {
+          throw std::runtime_error("[ib::add_remote_ifem_graph_entries] Missing remote IFEM "
+              "trace for immersed node " + std::to_string(ib_global_nodes[a]) + ".");
+        }
         owned_rows[a] = 1;
         supports.push_back(it->second);
         continue;
       }
 
-      supports.push_back(map_support_to_matrix_columns(com_mod, global_supports[a]));
+      supports.push_back(map_support_to_matrix_columns(columns, global_supports[a]));
     }
 
     add_ifem_graph_entries(com_mod, supports, owned_rows, mnnzeic, uInd);
@@ -697,8 +731,8 @@ void add_remote_ifem_graph_entries(ComMod& com_mod, const int solid_domain,
 }
 
 
-void add_exact_ifem_graph_entries(ComMod& com_mod, const int solid_domain,
-    int& mnnzeic, Array<int>& uInd)
+void add_exact_ifem_graph_entries(ComMod& com_mod, MatrixColumns& columns,
+    const int solid_domain, int& mnnzeic, Array<int>& uInd)
 {
   auto& ib_data = com_mod.ib;
   std::vector<int> local_records;
@@ -737,14 +771,14 @@ void add_exact_ifem_graph_entries(ComMod& com_mod, const int solid_domain,
 
     for (const auto& global_support_a : global_supports) {
       for (const int global_a : global_support_a) {
-        const int local_a = global_to_local_node(com_mod, global_a);
+        const int local_a = columns.local_node(global_a);
         if (local_a < 0) {
           continue;
         }
 
         for (const auto& global_support_b : global_supports) {
           for (const int global_b : global_support_b) {
-            const int column_b = matrix_column_for_global_node(com_mod, global_b);
+            const int column_b = columns.column(global_b);
             lhsa_ns::add_col(com_mod.tnNo, local_a, column_b, mnnzeic, uInd);
           }
         }
@@ -899,13 +933,13 @@ void add_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<const ifemCoupl
 }
 
 
-ifemCouplingType make_column_row_on_rank(ComMod& com_mod, const ifemCouplingType& row)
+ifemCouplingType make_column_row_on_rank(MatrixColumns& columns, const ifemCouplingType& row)
 {
   ifemCouplingType local_row = row;
   local_row.fluidNodes.resize(row.fluidGlobalNodes.size());
   local_row.fluidLocalNodes.resize(row.fluidGlobalNodes.size());
   for (int a = 0; a < row.fluidGlobalNodes.size(); a++) {
-    const int column = matrix_column_for_global_node(com_mod, row.fluidGlobalNodes(a));
+    const int column = columns.column(row.fluidGlobalNodes(a));
     local_row.fluidNodes(a) = column;
     local_row.fluidLocalNodes(a) = column;
   }
@@ -914,8 +948,8 @@ ifemCouplingType make_column_row_on_rank(ComMod& com_mod, const ifemCouplingType
 }
 
 
-void add_remote_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<int>& local_meta,
-    const std::vector<double>& local_values)
+void add_remote_ifem_spread_to_fluid(ComMod& com_mod, MatrixColumns& columns,
+    const std::vector<int>& local_meta, const std::vector<double>& local_values)
 {
   auto& ib_data = com_mod.ib;
   const int rank = com_mod.cm.idcm();
@@ -938,10 +972,12 @@ void add_remote_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<int>& lo
     const int fluid_owner = meta[meta_pos++];
     const int eNoN = meta[meta_pos++];
     std::vector<int> ib_global_nodes(eNoN);
+    std::vector<int> row_owners(eNoN);
     std::vector<std::vector<int>> global_supports(eNoN);
     int n_shape_values = 0;
     for (int a = 0; a < eNoN; a++) {
       ib_global_nodes[a] = meta[meta_pos++];
+      row_owners[a] = meta[meta_pos++];
       const int n_support = meta[meta_pos++];
       n_shape_values += n_support;
       global_supports[a].resize(n_support);
@@ -969,8 +1005,16 @@ void add_remote_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<int>& lo
     std::vector<int> owned_rows(eNoN, 0);
     for (int a = 0; a < eNoN; a++) {
       const int ib_global_node = ib_global_nodes[a];
-      const auto it = remote_rows.find(ib_global_node);
-      if (it != remote_rows.end()) {
+      // Add a row's contribution here only if the sending solid rank selected
+      // this rank's trace for it; otherwise the rank it did select adds it.
+      // Keying on the node alone would let a trace found for another solid
+      // copy of the node make two ranks add the same contribution.
+      if (row_owners[a] == rank) {
+        const auto it = remote_rows.find(ib_global_node);
+        if (it == remote_rows.end()) {
+          throw std::runtime_error("[ib::add_remote_ifem_spread_to_fluid] Missing remote IFEM "
+              "trace for immersed node " + std::to_string(ib_global_node) + ".");
+        }
         owned_rows[a] = 1;
         rows[a] = it->second;
         continue;
@@ -983,7 +1027,7 @@ void add_remote_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<int>& lo
       row.fluidGlobalNodes.resize(global_supports[a].size());
       row.N.resize(global_supports[a].size());
       for (int n = 0; n < global_supports[a].size(); n++) {
-        const int column = matrix_column_for_global_node(com_mod, global_supports[a][n]);
+        const int column = columns.column(global_supports[a][n]);
         row.fluidNodes(n) = column;
         row.fluidLocalNodes(n) = column;
         row.fluidGlobalNodes(n) = global_supports[a][n];
@@ -1013,6 +1057,149 @@ void add_remote_ifem_spread_to_fluid(ComMod& com_mod, const std::vector<int>& lo
     }
 
     add_ifem_spread_to_fluid(com_mod, rows, owned_rows, lR, lK);
+  }
+}
+
+
+/// @brief Fluid properties of the background domain that the immersed solid
+/// weak form subtracts for the artificial fluid in the overlap.
+struct ArtificialFluid
+{
+  const dmnType* domain = nullptr;
+  double density = 0.0;
+};
+
+ArtificialFluid find_artificial_fluid(const eqType& eq, const int fluid_domain)
+{
+  ArtificialFluid fluid;
+  for (int iDmn = 0; iDmn < eq.nDmn; iDmn++) {
+    const auto& dmn = eq.dmn[iDmn];
+    if (dmn.Id == fluid_domain && dmn.phys == consts::EquationType::phys_fluid) {
+      fluid.domain = &dmn;
+      fluid.density = dmn.prop.at(consts::PhysicalPropertyType::fluid_density);
+      return fluid;
+    }
+  }
+  throw std::runtime_error("[ib::construct_immersed_fsi] No fluid domain with id " +
+      std::to_string(fluid_domain) + " was found for the immersed method.");
+}
+
+/// @brief Subtract the work of the artificial fluid in the overlap from the
+/// immersed solid residual and tangent at one quadrature point (Eq. 6 of
+/// Black et al., Eng. Comput. 2026):
+///
+///   - int_{Omega_t} w . rho_f (a - f) dOmega
+///   - int_{Omega_t} 2 mu_f eps(w) : eps(v) dOmega
+///
+/// struct_2d/3d have already added rho_s (a - f) and the solid stress, so
+/// together the inertia uses rho_s - rho_f. The integrals are over the current
+/// configuration: the reference weight w is scaled by J. The tangent is taken
+/// with respect to the acceleration, like struct_2d/3d (am for the inertia,
+/// af*gam*dt for the velocity); the dependence of J, the spatial gradients and
+/// a non-Newtonian viscosity on the unknowns is left out of the tangent.
+///
+/// Nx holds the shape function gradients in the mesh configuration, and al, yl
+/// and dl the nodal acceleration, velocity and displacement (rows 0..nsd-1).
+void subtract_artificial_fluid(const ComMod& com_mod, const ArtificialFluid& fluid,
+    const int eNoN, const double w, const Vector<double>& N, const Array<double>& Nx,
+    const Array<double>& al, const Array<double>& yl, const Array<double>& dl,
+    const Array<double>& bfl, Array<double>& lR, Array3<double>& lK)
+{
+  using namespace consts;
+
+  const int nsd = com_mod.nsd;
+  const int dof = com_mod.dof;
+  const auto& eq = com_mod.eq[com_mod.cEq];
+  const auto& solid = eq.dmn[com_mod.cDmn];
+  const double dt = com_mod.dt;
+  const double am = eq.am;
+  const double afv = eq.af * eq.gam * dt;
+  const double rho_f = fluid.density;
+
+  // Deformation gradient from the mesh configuration, its determinant and
+  // the spatial shape function gradients grad_x(N_a) = F^{-T} Grad(N_a)
+  Eigen::MatrixXd F = Eigen::MatrixXd::Identity(nsd, nsd);
+  for (int a = 0; a < eNoN; a++) {
+    for (int i = 0; i < nsd; i++) {
+      for (int j = 0; j < nsd; j++) {
+        F(i,j) += dl(i,a) * Nx(j,a);
+      }
+    }
+  }
+  const double J = F.determinant();
+  if (J <= 0.0) {
+    throw std::runtime_error("[ib::construct_immersed_fsi] Non-positive Jacobian of the "
+        "immersed solid deformation.");
+  }
+  const Eigen::MatrixXd FinvT = F.inverse().transpose();
+  Eigen::MatrixXd gx(nsd, eNoN);
+  for (int a = 0; a < eNoN; a++) {
+    Eigen::VectorXd g(nsd);
+    for (int i = 0; i < nsd; i++) {
+      g(i) = Nx(i,a);
+    }
+    gx.col(a) = FinvT * g;
+  }
+  const double wJ = w * J;
+
+  // Acceleration minus body force, with the same body force as struct_2d/3d:
+  // nodal Bf interpolated, plus the solid domain's constant f_x, f_y, f_z
+  const PhysicalPropertyType body_force[3] = {PhysicalPropertyType::f_x,
+      PhysicalPropertyType::f_y, PhysicalPropertyType::f_z};
+  Eigen::VectorXd ud = Eigen::VectorXd::Zero(nsd);
+  for (int i = 0; i < nsd; i++) {
+    for (int a = 0; a < eNoN; a++) {
+      ud(i) += N(a) * (al(i,a) - bfl(i,a));
+    }
+    const auto it = solid.prop.find(body_force[i]);
+    if (it != solid.prop.end()) {
+      ud(i) -= it->second;
+    }
+  }
+
+  // Spatial velocity gradient vx(i,j) = dv_i/dx_j and strain rate 2 eps
+  Eigen::MatrixXd vx = Eigen::MatrixXd::Zero(nsd, nsd);
+  for (int a = 0; a < eNoN; a++) {
+    for (int i = 0; i < nsd; i++) {
+      for (int j = 0; j < nsd; j++) {
+        vx(i,j) += yl(i,a) * gx(j,a);
+      }
+    }
+  }
+  const Eigen::MatrixXd eps2 = vx + vx.transpose();
+
+  // Viscosity from the fluid domain's model at the shear rate
+  // gamma = sqrt(0.5 * (2 eps) : (2 eps)), as in the fluid assembly
+  double gamma = std::sqrt(0.5 * eps2.cwiseProduct(eps2).sum());
+  double mu = 0.0, mu_s = 0.0, mu_x = 0.0;
+  fluid::get_viscosity(com_mod, *fluid.domain, gamma, mu, mu_s, mu_x);
+
+  for (int a = 0; a < eNoN; a++) {
+    for (int i = 0; i < nsd; i++) {
+      double viscous = 0.0;
+      for (int j = 0; j < nsd; j++) {
+        viscous += eps2(i,j) * gx(j,a);
+      }
+      lR(i,a) -= wJ * (rho_f * N(a) * ud(i) + mu * viscous);
+    }
+  }
+
+  for (int b = 0; b < eNoN; b++) {
+    for (int a = 0; a < eNoN; a++) {
+      const double mass = am * rho_f * N(a) * N(b);
+      const double gagb = gx.col(a).dot(gx.col(b));
+      for (int i = 0; i < nsd; i++) {
+        for (int k = 0; k < nsd; k++) {
+          // d(2 eps_ij)/dv_bk grad_j N_a = delta_ik grad N_a . grad N_b
+          //                               + grad_k N_a grad_i N_b
+          double value = afv * mu * gx(k,a) * gx(i,b);
+          if (i == k) {
+            value += mass + afv * mu * gagb;
+          }
+          lK(i*dof + k,a,b) -= wJ * value;
+        }
+      }
+    }
   }
 }
 
@@ -1553,6 +1740,7 @@ void add_ifem_coupling_to_lhs_graph(ComMod& com_mod, int& mnnzeic, Array<int>& u
     build_coupling_rows(com_mod, fluid_domain, "add_ifem_coupling_to_lhs_graph");
   }
 
+  MatrixColumns columns(com_mod);
   std::vector<std::vector<std::vector<int>>> fluid_mesh_neighbors(com_mod.nMsh);
   std::vector<int> fluid_mesh_neighbors_built(com_mod.nMsh, 0);
   std::vector<std::vector<int>> graph_nodes(ib_data.tnNo);
@@ -1609,7 +1797,7 @@ void add_ifem_coupling_to_lhs_graph(ComMod& com_mod, int& mnnzeic, Array<int>& u
           owned_rows[a] = 1;
           supports.push_back(graph_nodes[ib_a]);
         } else {
-          supports.push_back(map_support_to_matrix_columns(com_mod,
+          supports.push_back(map_support_to_matrix_columns(columns,
               std::vector<int>(row.fluidGlobalNodes.begin(), row.fluidGlobalNodes.end())));
         }
       }
@@ -1618,9 +1806,9 @@ void add_ifem_coupling_to_lhs_graph(ComMod& com_mod, int& mnnzeic, Array<int>& u
   }
 
   if (!com_mod.cm.seq()) {
-    add_remote_ifem_graph_entries(com_mod, solid_domain, remote_graph_nodes, mnnzeic, uInd);
+    add_remote_ifem_graph_entries(com_mod, columns, solid_domain, remote_graph_nodes, mnnzeic, uInd);
     // Close locally owned rows over remote solid-element supports as well.
-    add_exact_ifem_graph_entries(com_mod, solid_domain, mnnzeic, uInd);
+    add_exact_ifem_graph_entries(com_mod, columns, solid_domain, mnnzeic, uInd);
   }
 }
 
@@ -1742,6 +1930,8 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
     project_remote_fluid_state_to_solid(com_mod, Ag, Yg);
   }
 
+  MatrixColumns columns(com_mod);
+  const ArtificialFluid artificial_fluid = find_artificial_fluid(eq, fluid_domain);
   std::vector<int> remote_spread_meta;
   std::vector<double> remote_spread_values;
 
@@ -1851,6 +2041,11 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
                                active_stress_evaluator, lR, lK, recompute_visc);
         }
 
+        // The overlap also holds artificial fluid: use rho_s - rho_f and
+        // subtract the fluid viscous stress (Eq. 6).
+        subtract_artificial_fluid(com_mod, artificial_fluid, eNoN, w, N, Nx,
+            al, yl, dl, bfl, lR, lK);
+
         if (compute_prestress) {
           for (int a = 0; a < eNoN; a++) {
             const int global_Ac = ib_data.gN(ptr(a));
@@ -1888,7 +2083,7 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
               owned_rows[a] = 1;
               local_rows[a] = rows[a];
             } else {
-              column_rows[a] = make_column_row_on_rank(com_mod, *rows[a]);
+              column_rows[a] = make_column_row_on_rank(columns, *rows[a]);
               local_rows[a] = &column_rows[a];
             }
           }
@@ -1904,6 +2099,7 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
         for (int a = 0; a < eNoN; a++) {
           const auto& row = *rows[a];
           remote_spread_meta.push_back(row.ibGlobalNode);
+          remote_spread_meta.push_back(row.fluidElemOwnerRank);
           remote_spread_meta.push_back(row.fluidGlobalNodes.size());
           for (int n = 0; n < row.fluidGlobalNodes.size(); n++) {
             remote_spread_meta.push_back(row.fluidGlobalNodes(n));
@@ -1935,7 +2131,7 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
   }
 
   if (!com_mod.cm.seq()) {
-    add_remote_ifem_spread_to_fluid(com_mod, remote_spread_meta, remote_spread_values);
+    add_remote_ifem_spread_to_fluid(com_mod, columns, remote_spread_meta, remote_spread_values);
   }
 }
 
