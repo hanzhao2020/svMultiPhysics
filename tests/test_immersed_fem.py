@@ -82,3 +82,23 @@ def test_square_tube_2d(n_proc, serial_results):
 
 def test_square_tube_3d(n_proc, serial_results):
     _check_square_tube("square_tube_3d", n_proc, serial_results)
+
+
+def test_square_tube_2d_fixed_solid_face():
+    """A Dirichlet condition on a solid face inside the flow holds that face.
+
+    The left face of the block is not on a fluid wall, so its motion would
+    otherwise follow the interpolated fluid velocity.
+    """
+    folder = os.path.join("cases", base_folder, "square_tube_2d")
+    run_by_name(
+        folder, "solver_fixed_left.xml", 3, n_proc=1, result_prefix="result_fluid_"
+    )
+    solid = meshio.read(os.path.join(folder, "1-procs", "result_solid_003.vtu"))
+    x = solid.points[:, 0]
+    left = np.isclose(x, x.min())
+    assert left.sum() > 0
+    for field in ("Displacement", "Velocity"):
+        values = solid.point_data[field]
+        assert np.all(values[left] == 0.0), f"{field} on the fixed face is not zero"
+        assert np.abs(values[~left]).max() > 0.0, f"{field} is zero everywhere"

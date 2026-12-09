@@ -1514,6 +1514,13 @@ class ibType
     /// @brief Background fluid element grid used to locate immersed nodes.
     ibElementGridType fluidGrid;
 
+    /// @brief Velocity components of immersed nodes prescribed by Dirichlet
+    /// conditions (nsd x tnNo, 1 when prescribed; empty when there are none).
+    Array<int> dirMask;
+
+    /// @brief Whether dirMask has been built.
+    bool dirMaskBuilt = false;
+
     /// @brief Velocity (new)
     Array<double> Yb;
 

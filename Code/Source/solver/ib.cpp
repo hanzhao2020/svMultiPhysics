@@ -392,6 +392,115 @@ const std::pair<int,int>* fluid_grid_candidates(const ComMod& com_mod, const int
   return grid.elems.data() + grid.start[cell];
 }
 
+/// @brief Mark the immersed-node velocity components set by Dirichlet conditions.
+///
+/// The constraint of Eq. 9 of Black et al. (2026) holds only at solid nodes off
+/// Dirichlet boundaries. Those nodes keep the motion set_bc_dir prescribes
+/// instead of the interpolated fluid motion, and their Lagrange multiplier is
+/// not spread to the fluid.
+void build_solid_dirichlet_mask(ComMod& com_mod)
+{
+  auto& ib_data = com_mod.ib;
+  if (ib_data.dirMaskBuilt) {
+    return;
+  }
+  ib_data.dirMaskBuilt = true;
+  ib_data.dirMask.clear();
+
+  const eqType* immersed_eq = nullptr;
+  for (const auto& eq : com_mod.eq) {
+    if (eq.immersed_method) {
+      immersed_eq = &eq;
+      break;
+    }
+  }
+  if (immersed_eq == nullptr || ib_data.tnNo == 0) {
+    return;
+  }
+
+  std::unordered_map<int,int> node_to_ib;
+  for (int a = 0; a < ib_data.tnNo; a++) {
+    node_to_ib.emplace(ib_data.gN(a), a);
+  }
+
+  const int nsd = com_mod.nsd;
+  Array<int> mask(nsd, ib_data.tnNo);
+  mask = 0;
+  bool any = false;
+
+  for (const auto& bc : immersed_eq->bc) {
+    if (!utils::btest(bc.bType, consts::iBC_Dir) || bc.weakDir) {
+      continue;
+    }
+
+    std::vector<bool> components(nsd, false);
+    bool any_direction = false;
+    for (int i = 0; i < nsd; i++) {
+      components[i] = bc.eDrn.size() > i && bc.eDrn(i) != 0;
+      any_direction = any_direction || components[i];
+    }
+    if (!any_direction) {
+      std::fill(components.begin(), components.end(), true);
+    }
+
+    const auto& face = com_mod.msh[bc.iM].fa[bc.iFa];
+    for (int a = 0; a < face.nNo; a++) {
+      const auto it = node_to_ib.find(face.gN(a));
+      if (it == node_to_ib.end()) {
+        continue;
+      }
+      for (int i = 0; i < nsd; i++) {
+        if (components[i]) {
+          mask(i,it->second) = 1;
+          any = true;
+        }
+      }
+    }
+  }
+
+  if (any) {
+    ib_data.dirMask = mask;
+  }
+}
+
+
+/// @brief Whether velocity component i of immersed node a is prescribed.
+bool solid_dirichlet(const ibType& ib_data, const int i, const int a)
+{
+  return ib_data.dirMask.size() != 0 && ib_data.dirMask(i,a) != 0;
+}
+
+
+/// @brief Drop the rows and columns of prescribed components from a solid element's
+/// residual and tangent before they are spread to the fluid.
+void remove_solid_dirichlet_dofs(const ComMod& com_mod, const Vector<int>& ib_nodes,
+    Array<double>& lR, Array3<double>& lK)
+{
+  const auto& ib_data = com_mod.ib;
+  if (ib_data.dirMask.size() == 0) {
+    return;
+  }
+
+  const int nsd = com_mod.nsd;
+  const int dof = com_mod.dof;
+  const int eNoN = ib_nodes.size();
+  for (int a = 0; a < eNoN; a++) {
+    for (int i = 0; i < nsd; i++) {
+      const bool row_fixed = solid_dirichlet(ib_data, i, ib_nodes(a));
+      if (row_fixed) {
+        lR(i,a) = 0.0;
+      }
+      for (int b = 0; b < eNoN; b++) {
+        for (int k = 0; k < nsd; k++) {
+          if (row_fixed || solid_dirichlet(ib_data, k, ib_nodes(b))) {
+            lK(i*dof + k,a,b) = 0.0;
+          }
+        }
+      }
+    }
+  }
+}
+
 std::vector<int> fluid_trace_key(const ifemCouplingType& trace)
 {
   std::vector<int> key(trace.fluidGlobalNodes.begin(), trace.fluidGlobalNodes.end());
@@ -1945,6 +2054,16 @@ void project_fluid_increment_to_solid(ComMod& com_mod)
   if (!com_mod.cm.seq()) {
     project_remote_fluid_increment_to_solid(com_mod, fluid_increment);
   }
+
+  // Prescribed components keep the motion set_bc_dir gave them.
+  build_solid_dirichlet_mask(com_mod);
+  for (int a = 0; a < ib_data.tnNo; a++) {
+    for (int i = 0; i < nsd; i++) {
+      if (solid_dirichlet(ib_data, i, a)) {
+        com_mod.R(i,ib_data.gN(a)) = 0.0;
+      }
+    }
+  }
 }
 
 
@@ -2168,6 +2287,8 @@ void initialize_immersed_meshes(ComMod& com_mod) {
   ib_data.vmsSurfaceFacets.clear();
   ib_data.vmsSurfaceFacetsFound = false;
   ib_data.fluidGrid = ibElementGridType();
+  ib_data.dirMask.clear();
+  ib_data.dirMaskBuilt = false;
 
   std::vector<int> immersed_mesh_indices;
   std::unordered_map<int,int> global_to_ib;
@@ -2466,9 +2587,12 @@ void project_fluid_velocity_to_solid(ComMod& com_mod, SolutionStates& solutions)
   if (!com_mod.cm.seq()) {
     project_remote_fluid_field_to_solid(com_mod, velocity, ib_data.Yb);
   }
+  build_solid_dirichlet_mask(com_mod);
   for (int a = 0; a < ib_data.tnNo; a++) {
     for (int i = 0; i < nsd; i++) {
-      velocity(i,ib_data.gN(a)) = ib_data.Yb(i,a);
+      if (!solid_dirichlet(ib_data, i, a)) {
+        velocity(i,ib_data.gN(a)) = ib_data.Yb(i,a);
+      }
     }
   }
 }
@@ -2557,6 +2681,17 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
   }
   if (!com_mod.cm.seq()) {
     project_remote_fluid_state_to_solid(com_mod, Ag, Yg);
+  }
+
+  // Prescribed components use the solid node's own (Dirichlet) state.
+  build_solid_dirichlet_mask(com_mod);
+  for (int a = 0; a < ib_data.tnNo; a++) {
+    for (int i = 0; i < nsd; i++) {
+      if (solid_dirichlet(ib_data, i, a)) {
+        ib_data.Auk(i,a) = Ag(i,ib_data.gN(a));
+        ib_data.Yb(i,a) = Yg(i,ib_data.gN(a));
+      }
+    }
   }
 
   MatrixColumns columns(com_mod);
@@ -2692,6 +2827,8 @@ void construct_immersed_fsi(ComMod& com_mod, CepMod& cep_mod, const mshType& lM,
           ib_data.R(i,ib_a) += lR(i,a);
         }
       }
+
+      remove_solid_dirichlet_dofs(com_mod, ptr, lR, lK);
 
       std::vector<const ifemCouplingType*> rows;
       rows.reserve(eNoN);
